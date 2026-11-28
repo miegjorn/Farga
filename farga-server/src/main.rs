@@ -1,14 +1,8 @@
-mod db;
-mod docs;
 mod librarian;
-mod optimizer;
-mod routes;
-mod state;
 
 use std::{path::PathBuf, sync::Arc};
 use sqlx::sqlite::SqlitePoolOptions;
-use state::AppState;
-use docs::DocsTree;
+use farga_server::{docs::DocsTree, optimizer, routes, state::AppState};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {

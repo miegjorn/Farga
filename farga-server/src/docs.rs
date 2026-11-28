@@ -19,7 +19,7 @@ impl DocsTree {
         let mut items = Vec::new();
         for entry in std::fs::read_dir(dir)? {
             let path = entry?.path();
-            if path.extension().map_or(false, |e| e == "md") {
+            if path.extension().is_some_and(|e| e == "md") {
                 items.push(std::fs::read_to_string(path)?);
             }
         }
