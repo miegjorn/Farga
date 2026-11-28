@@ -34,9 +34,25 @@ jobs:
       - uses: docker/build-push-action@v5
         with:
           push: ${{ github.event_name != 'pull_request' }}
+          # PRs: load the image locally so the smoke test below can run it.
+          load: ${{ github.event_name == 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           cache-from: type=gha,scope=${{ github.workflow }}
           cache-to: type=gha,mode=max,scope=${{ github.workflow }}
+      - name: Smoke test (image with no env finds its docs)
+        if: github.event_name == 'pull_request'
+        run: |
+          IMAGE="$(echo "${{ steps.meta.outputs.tags }}" | head -n1)"
+          docker run -d --name farga-smoke -p 7500:7500 "$IMAGE"
+          ok=""
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:7500/health >/dev/null 2>&1; then ok=1; break; fi
+            sleep 1
+          done
+          if [ -z "$ok" ]; then docker logs farga-smoke; echo "server did not become healthy"; exit 1; fi
+          body="$(curl -fsS http://localhost:7500/context/org/occitan)"
+          docker rm -f farga-smoke >/dev/null
+          echo "$body" | grep -q "Occitan" || { echo "image did not serve the baked docs (empty org context)"; exit 1; }
 
   update-caissa:
 
