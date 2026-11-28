@@ -34,7 +34,8 @@ const MCP_BODY_LIMIT: usize = 2 * 1024 * 1024;
 #[derive(Clone)]
 pub enum AuthConfig {
     Off,
-    Enforce(Arc<Vec<u8>>),
+    /// Accepted tokens: the current one first, then an optional previous one (rotation).
+    Enforce(Arc<Vec<Vec<u8>>>),
 }
 
 impl std::fmt::Debug for AuthConfig {
@@ -48,23 +49,53 @@ impl std::fmt::Debug for AuthConfig {
 
 impl AuthConfig {
     pub fn enforce(token: &str) -> Self {
-        AuthConfig::Enforce(Arc::new(token.as_bytes().to_vec()))
+        AuthConfig::Enforce(Arc::new(vec![token.as_bytes().to_vec()]))
+    }
+
+    /// Enforce with a current token and an optional previous one (zero-downtime rotation).
+    /// A blank or identical previous token is ignored.
+    pub fn enforce_with_previous(token: &str, previous: Option<&str>) -> Self {
+        let mut tokens = vec![token.as_bytes().to_vec()];
+        if let Some(p) = previous.map(str::trim).filter(|p| !p.is_empty() && *p != token) {
+            tokens.push(p.as_bytes().to_vec());
+        }
+        AuthConfig::Enforce(Arc::new(tokens))
+    }
+
+    /// True when a previous (rotation) token is configured.
+    pub fn has_previous(&self) -> bool {
+        matches!(self, AuthConfig::Enforce(t) if t.len() > 1)
     }
 
     /// Build from `FARGA_AUTH_MODE`, `FARGA_WRITE_TOKEN` / `FARGA_WRITE_TOKEN_FILE`.
     pub fn from_env() -> anyhow::Result<Self> {
-        Self::from_parts(
+        Self::from_parts_rotating(
             std::env::var("FARGA_AUTH_MODE").ok().as_deref(),
             std::env::var("FARGA_WRITE_TOKEN").ok().as_deref(),
             std::env::var("FARGA_WRITE_TOKEN_FILE").ok().as_deref(),
+            std::env::var("FARGA_WRITE_TOKEN_PREVIOUS").ok().as_deref(),
+            std::env::var("FARGA_WRITE_TOKEN_PREVIOUS_FILE").ok().as_deref(),
         )
     }
 
-    /// Pure core of [`from_env`]: `mode`, inline `token`, and `token_file` path.
+    /// `from_parts_rotating` without a previous token.
     pub fn from_parts(
         mode: Option<&str>,
         token: Option<&str>,
         token_file: Option<&str>,
+    ) -> anyhow::Result<Self> {
+        Self::from_parts_rotating(mode, token, token_file, None, None)
+    }
+
+    /// Pure core of [`from_env`]. `previous`/`previous_file` is the optional rotation token
+    /// (file wins over inline). A blank previous token means "none" (a secret mount may be
+    /// emptied once rotation is done); an unreadable previous file is an error.
+    pub fn from_parts_rotating(
+        mode: Option<&str>,
+        token: Option<&str>,
+        token_file: Option<&str>,
+        previous: Option<&str>,
+        previous_file: Option<&str>,
     ) -> anyhow::Result<Self> {
         match mode.unwrap_or("off").trim().to_ascii_lowercase().as_str() {
             "" | "off" => Ok(AuthConfig::Off),
@@ -79,7 +110,14 @@ impl AuthConfig {
                 };
                 let token = token.trim();
                 anyhow::ensure!(!token.is_empty(), "write token must not be empty");
-                Ok(AuthConfig::enforce(token))
+                let previous = if let Some(path) = previous_file {
+                    Some(std::fs::read_to_string(path).map_err(|e| {
+                        anyhow::anyhow!("cannot read FARGA_WRITE_TOKEN_PREVIOUS_FILE {}: {}", path, e)
+                    })?)
+                } else {
+                    previous.map(str::to_owned)
+                };
+                Ok(AuthConfig::enforce_with_previous(token, previous.as_deref()))
             }
             other => anyhow::bail!("invalid FARGA_AUTH_MODE '{}': expected off or enforce", other),
         }
@@ -87,13 +125,24 @@ impl AuthConfig {
 }
 
 pub fn token_matches(expected: &[u8], header_value: Option<&str>) -> bool {
+    token_matches_any(&[expected.to_vec()], header_value)
+}
+
+/// Match against every accepted token. Every token is always compared and the results are
+/// combined without short-circuiting, so timing does not reveal which token (if any) matched.
+pub fn token_matches_any(expected: &[Vec<u8>], header_value: Option<&str>) -> bool {
     let Some(v) = header_value else { return false };
     let Some((scheme, token)) = v.split_once(' ') else { return false };
     if !scheme.eq_ignore_ascii_case("bearer") {
         return false;
     }
-    // ct_eq on slices of unequal length returns false without leaking content.
-    bool::from(token.trim().as_bytes().ct_eq(expected))
+    let provided = token.trim().as_bytes();
+    let mut ok = subtle::Choice::from(0u8);
+    for e in expected {
+        // ct_eq on slices of unequal length returns false without leaking content.
+        ok |= provided.ct_eq(e.as_slice());
+    }
+    bool::from(ok)
 }
 
 /// True if this JSON-RPC payload contains anything other than read-only calls.
@@ -139,7 +188,7 @@ pub async fn require_write_auth(
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let ok = token_matches(&expected, provided.as_deref());
+    let ok = token_matches_any(&expected, provided.as_deref());
 
     if req.uri().path() == "/mcp" {
         if ok {
@@ -213,7 +262,7 @@ mod tests {
         std::fs::write(&f, "  from-file\n").unwrap();
         let cfg = AuthConfig::from_parts(Some("enforce"), Some("inline"), f.to_str()).unwrap();
         let AuthConfig::Enforce(t) = cfg else { panic!("expected enforce") };
-        assert_eq!(t.as_slice(), b"from-file");
+        assert_eq!(t.as_slice(), &[b"from-file".to_vec()]);
         std::fs::write(&f, "\n").unwrap();
         assert!(AuthConfig::from_parts(Some("enforce"), Some("inline"), f.to_str()).is_err());
         std::fs::remove_dir_all(&dir).ok();
@@ -221,8 +270,59 @@ mod tests {
 
     #[test]
     fn debug_redacts_token() {
-        let s = format!("{:?}", AuthConfig::enforce("super-secret"));
-        assert!(!s.contains("super-secret"));
+        let s = format!("{:?}", AuthConfig::enforce_with_previous("super-secret", Some("old-secret")));
+        assert!(!s.contains("super-secret") && !s.contains("old-secret"));
+    }
+
+    fn tokens(c: AuthConfig) -> Vec<Vec<u8>> {
+        let AuthConfig::Enforce(t) = c else { panic!("expected enforce") };
+        (*t).clone()
+    }
+
+    #[test]
+    fn previous_token_parsing() {
+        let r = |tok, prev, pf| AuthConfig::from_parts_rotating(Some("enforce"), tok, None, prev, pf);
+        assert_eq!(tokens(r(Some("new"), Some("old"), None).unwrap()), vec![b"new".to_vec(), b"old".to_vec()]);
+        // blank / absent / identical previous => none
+        assert_eq!(tokens(r(Some("new"), None, None).unwrap()).len(), 1);
+        assert_eq!(tokens(r(Some("new"), Some("  \n"), None).unwrap()).len(), 1);
+        assert_eq!(tokens(r(Some("new"), Some("new"), None).unwrap()).len(), 1);
+        // unreadable previous file is an error, not silently ignored
+        assert!(r(Some("new"), None, Some("/nonexistent/farga-prev")).is_err());
+        assert!(!r(Some("new"), None, None).unwrap().has_previous());
+        assert!(r(Some("new"), Some("old"), None).unwrap().has_previous());
+    }
+
+    #[test]
+    fn previous_file_wins_and_off_ignores_previous() {
+        let dir = std::env::temp_dir().join(format!("farga-prev-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("prev");
+        std::fs::write(&f, " old-from-file\n").unwrap();
+        let c = AuthConfig::from_parts_rotating(Some("enforce"), Some("new"), None, Some("inline-old"), f.to_str()).unwrap();
+        assert_eq!(tokens(c), vec![b"new".to_vec(), b"old-from-file".to_vec()]);
+        // emptied mount after rotation completes => no previous
+        std::fs::write(&f, "").unwrap();
+        let c = AuthConfig::from_parts_rotating(Some("enforce"), Some("new"), None, None, f.to_str()).unwrap();
+        assert_eq!(tokens(c).len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+        // previous token alone never enables enforcement
+        assert!(matches!(
+            AuthConfig::from_parts_rotating(Some("off"), None, None, Some("old"), None).unwrap(),
+            AuthConfig::Off
+        ));
+        // ...and enforce still needs a current token
+        assert!(AuthConfig::from_parts_rotating(Some("enforce"), None, None, Some("old"), None).is_err());
+    }
+
+    #[test]
+    fn matches_any_accepts_each_and_rejects_others() {
+        let t = vec![b"new".to_vec(), b"old".to_vec()];
+        assert!(token_matches_any(&t, Some("Bearer new")));
+        assert!(token_matches_any(&t, Some("Bearer old")));
+        assert!(!token_matches_any(&t, Some("Bearer older")));
+        assert!(!token_matches_any(&t, Some("Bearer ")));
+        assert!(!token_matches_any(&t, None));
     }
 
     #[test]

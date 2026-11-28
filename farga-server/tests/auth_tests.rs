@@ -171,3 +171,42 @@ async fn kv_patch_and_delete_with_valid_token() {
         assert!(st.is_success(), "{m} with token gave {st}");
     }
 }
+
+// ── token rotation (#24) ──────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn rotation_accepts_current_and_previous_but_nothing_else() {
+    let app = app(AuthConfig::enforce_with_previous("new-token", Some("old-token"))).await;
+    for t in ["new-token", "old-token"] {
+        let h = format!("Bearer {t}");
+        assert_eq!(status(&app, req("POST", "/signals", SIGNAL, Some(&h))).await, StatusCode::CREATED, "{t}");
+        let write = call("write_signal");
+        assert_ne!(status(&app, req("POST", "/mcp", &write, Some(&h))).await, StatusCode::UNAUTHORIZED, "mcp {t}");
+    }
+    for bad in ["Bearer older-token", "Bearer new-tokenx", "Bearer ", "Basic new-token"] {
+        assert_eq!(status(&app, req("POST", "/signals", SIGNAL, Some(bad))).await, StatusCode::UNAUTHORIZED, "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn dropping_previous_token_revokes_it() {
+    let app = app(AuthConfig::enforce_with_previous("new-token", None)).await;
+    assert_eq!(status(&app, req("POST", "/signals", SIGNAL, Some("Bearer old-token"))).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(status(&app, req("POST", "/signals", SIGNAL, Some("Bearer new-token"))).await, StatusCode::CREATED);
+}
+
+/// The 401 must not reveal whether a token was close, current, or previous.
+#[tokio::test]
+async fn rejection_response_is_identical_for_all_failures() {
+    let app = app(AuthConfig::enforce_with_previous("new-token", Some("old-token"))).await;
+    let mut seen = Vec::new();
+    for h in [None, Some("Bearer nope"), Some("Bearer new-tokenx"), Some("Bearer old-tokenx")] {
+        let resp = app.clone().oneshot(req("POST", "/signals", SIGNAL, h)).await.unwrap();
+        let st = resp.status();
+        let www = resp.headers().get("www-authenticate").cloned();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        seen.push((st, www, body));
+    }
+    assert!(seen.windows(2).all(|w| w[0] == w[1]), "responses differ: {seen:?}");
+    assert_eq!(seen[0].0, StatusCode::UNAUTHORIZED);
+}

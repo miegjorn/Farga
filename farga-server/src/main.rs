@@ -11,6 +11,9 @@ async fn main() -> anyhow::Result<()> {
     // Fail fast on a bad auth config, before touching the database or spawning tasks.
     let auth = auth::AuthConfig::from_env()?;
     tracing::info!("write auth: {:?}", auth);
+    if auth.has_previous() {
+        tracing::info!("write auth: a previous (rotation) token is also accepted");
+    }
 
     let db_path = std::env::var("FARGA_DB").unwrap_or("farga.db".into());
     let docs_path = std::env::var("FARGA_DOCS").unwrap_or("docs".into());
