@@ -112,7 +112,7 @@ async fn list_kv_namespace_returns_all_live_keys() {
     for key in &["pod-a", "pod-b", "pod-c"] {
         let req = Request::builder()
             .method("PUT")
-            .uri(&format!("/kv/guilhem/instances/{}", key))
+            .uri(format!("/kv/guilhem/instances/{}", key))
             .header("content-type", "application/json")
             .body(Body::from(r#"{"value":{"alive":true}}"#))
             .unwrap();

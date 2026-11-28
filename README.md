@@ -573,7 +573,7 @@ Adds role-level filtering to the context graph. `read_role_level` restricts a no
 
 ## Optimizer Agent
 
-`farga-server/src/optimizer.rs` — currently stubbed for v0.2.0, with two entry points defined:
+`farga-server/src/optimizer.rs` — two entry points. Job 1 (lint) is implemented; Job 2 (sweep) is a skeleton that produces findings only — PR creation through Gardian and a code host is not yet implemented.
 
 ### Job 1 — Write-triggered scoped pass
 
@@ -587,7 +587,7 @@ on_write(node_id):
     if content contradicts sibling → add conflicts_with edge, queue for sweep
 ```
 
-Implemented as `run_write_triggered(node_id: &str)`.
+Implemented as `run_write_triggered(pool, node_id)`, called fire-and-forget from `POST /signals` and `POST /artifacts`. Currently a **log-only lint** of the depth-3 subgraph: it reports dangling edges, stale references (a live node pointing at a stale one via `referenced_by`/`derived_from`/`promotes_to`/`contributes_to`/`is_part_of`) and schema violations (empty Signal/Artifact content, untitled Artifact, Reference without a JSON `url`). It does not yet mark nodes stale or add `conflicts_with` edges.
 
 ### Job 2 — Scheduled full sweep
 
@@ -608,7 +608,13 @@ for each finding:
 whisper OrgAgent with all PR links via Charradissa
 ```
 
-Implemented as `run_scheduled_sweep()`.
+Implemented as `run_scheduled_sweep(pool)`: **skeleton** — gathers recent live signals/artifacts per project, asks the LLM (Anthropic) for findings, and logs them. No PRs are opened yet. Opt-in via environment (see below).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `OPTIMIZER_SWEEP_ENABLED` | *(off)* | `true`/`1` starts the sweep loop (spends LLM tokens; needs `ANTHROPIC_API_KEY`) |
+| `OPTIMIZER_SWEEP_INTERVAL_HOURS` | `24` | Interval between sweeps |
+| `OPTIMIZER_MODEL` | `claude-sonnet-4-6` | Model used for the sweep |
 
 The optimizer authenticates to the code host (GitHub or GitLab) via Gardian (`github_access` / `gitlab_access` capability). On merge, a webhook triggers hot-reload of `docs/` and applies any pending migrations.
 
@@ -689,6 +695,8 @@ farga-server
 ### Write authentication
 
 In `enforce` mode the token is compared in constant time. Protected: every non-GET/HEAD/OPTIONS request (`POST /signals`, `/artifacts`, `/audit`, `/governance`, `/governance/decisions`, and `PUT`/`PATCH`/`DELETE /kv/*`), plus `POST /mcp` calls to any tool other than the read-only ones (`read_context`, `search_signals`, `list_projects`, `read_context_node`, `list_context_nodes`, `resolve_reference`, `get_discipline`); `write_signal`, `write_artifact`, `write_context_node`, etc. require the token. Unknown tools also require it.
+
+A rejected `/mcp` write returns a plain HTTP `401` (with `WWW-Authenticate: Bearer`), not a JSON-RPC error object; MCP clients must be configured to send the `Authorization` header. Unauthenticated `/mcp` bodies larger than 2 MiB are rejected with `413`. The server also checks the auth configuration first at startup, so a bad `FARGA_AUTH_MODE` or a missing token aborts before the database is opened.
 
 **Read routes stay open** (all `GET`s, `/health`, MCP `initialize`/`tools/list` and read tools). This is intentional for now: reads are cluster-internal. Authenticating reads is a separate decision.
 

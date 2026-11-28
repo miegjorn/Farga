@@ -10,7 +10,6 @@ use axum::{routing::{get, post}, Router};
 use crate::{auth::{require_write_auth, AuthConfig}, state::AppState};
 
 /// Router with authentication off (all routes open).
-#[allow(dead_code)] // used by lib consumers/tests; the binary uses router_with_auth
 pub fn router(state: AppState) -> Router {
     router_with_auth(state, AuthConfig::Off)
 }

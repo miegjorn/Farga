@@ -223,3 +223,33 @@ async fn get_audit_returns_newest_first() {
     assert_eq!(entries[0].capability, "second_capability");
     assert_eq!(entries[1].capability, "first_capability");
 }
+
+#[tokio::test]
+async fn get_audit_agent_filter_is_exact_not_wildcard() {
+    let pool = test_pool().await;
+    let app = test_app(pool.clone());
+
+    for agent in ["gardian", "gardian-2", "guilhem"] {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/audit")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_string(&make_entry(agent, "github_access")).unwrap()))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::CREATED);
+    }
+
+    // `%` and `_` must be treated literally, and a prefix must not match.
+    for (q, expected) in [("gardian", 1), ("gard%25", 0), ("gardia_", 0), ("%25", 0), ("gardian-2", 1)] {
+        let req = Request::builder()
+            .method("GET")
+            .uri(format!("/audit?agent={q}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let entries: Vec<AuditEntry> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(entries.len(), expected, "agent={q}");
+    }
+}

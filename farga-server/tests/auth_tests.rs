@@ -91,3 +91,83 @@ async fn mcp_write_tools_need_token_read_tools_do_not() {
     let batch = format!("[{list},{write}]");
     assert_eq!(status(&app, req("POST", "/mcp", &batch, None)).await, StatusCode::UNAUTHORIZED);
 }
+
+const ADMIN: &str = "Bearer s3cret-token";
+
+fn call(name: &str) -> String {
+    format!(r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{name}","arguments":{{}}}}}}"#)
+}
+
+/// Pin MCP_READ_TOOLS to the real tool list: every entry must exist, and every
+/// tool not in the allowlist must demand the token.
+#[tokio::test]
+async fn mcp_read_allowlist_matches_real_tool_list() {
+    use farga_server::auth::MCP_READ_TOOLS;
+    let app = app(AuthConfig::enforce(TOKEN)).await;
+    let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+    let resp = app.clone().oneshot(req("POST", "/mcp", list, None)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let names: Vec<String> = v["result"]["tools"]
+        .as_array()
+        .expect("tools/list result")
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect();
+    assert!(!names.is_empty());
+    for r in MCP_READ_TOOLS {
+        assert!(names.iter().any(|n| n == r), "MCP_READ_TOOLS entry '{r}' is not a real tool");
+    }
+    for n in &names {
+        let st = status(&app, req("POST", "/mcp", &call(n), None)).await;
+        if MCP_READ_TOOLS.contains(&n.as_str()) {
+            assert_ne!(st, StatusCode::UNAUTHORIZED, "read tool {n} should be open");
+        } else {
+            assert_eq!(st, StatusCode::UNAUTHORIZED, "write tool {n} must need the token");
+        }
+    }
+}
+
+#[tokio::test]
+async fn mcp_fails_closed_on_odd_bodies() {
+    let app = app(AuthConfig::enforce(TOKEN)).await;
+    for body in [
+        "not json",
+        "",
+        "[]garbage",
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"no_such_tool"}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":5}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call"}"#,
+    ] {
+        assert_eq!(status(&app, req("POST", "/mcp", body, None)).await, StatusCode::UNAUTHORIZED, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn mcp_batch_with_write_and_valid_token_passes_auth() {
+    let app = app(AuthConfig::enforce(TOKEN)).await;
+    let batch = format!("[{},{}]", call("list_projects"), call("write_signal"));
+    assert_eq!(status(&app, req("POST", "/mcp", &batch, None)).await, StatusCode::UNAUTHORIZED);
+    // With the token the middleware lets it through (the handler may still reject a batch; just not with 401).
+    assert_ne!(status(&app, req("POST", "/mcp", &batch, Some(ADMIN))).await, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn mcp_oversized_unauthenticated_body_is_rejected() {
+    let app = app(AuthConfig::enforce(TOKEN)).await;
+    let big = format!(r#"{{"method":"tools/list","pad":"{}"}}"#, "a".repeat(3 * 1024 * 1024));
+    assert_eq!(status(&app, req("POST", "/mcp", &big, None)).await, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn kv_patch_and_delete_with_valid_token() {
+    let app = app(AuthConfig::enforce(TOKEN)).await;
+    assert_eq!(status(&app, req("PUT", "/kv/ns/k", r#"{"value":{"a":1}}"#, Some(ADMIN))).await, StatusCode::NO_CONTENT);
+    for (m, body) in [("PATCH", r#"{"value":{"a":2}}"#), ("DELETE", "")] {
+        assert_eq!(status(&app, req(m, "/kv/ns/k", body, None)).await, StatusCode::UNAUTHORIZED, "{m} no token");
+        let st = status(&app, req(m, "/kv/ns/k", body, Some(ADMIN))).await;
+        assert!(st.is_success(), "{m} with token gave {st}");
+    }
+}

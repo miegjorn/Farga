@@ -37,9 +37,11 @@ pub async fn get_audit(
     let limit = q.limit.unwrap_or(100).min(500);
     let rows: Vec<(Option<String>,)> = if let Some(agent) = q.agent {
         sqlx::query_as(
-            "SELECT content FROM nodes WHERE kind = 'AuditEntry' AND content LIKE ? AND stale = 0 ORDER BY created_at DESC LIMIT ?"
+            "SELECT content FROM nodes WHERE kind = 'AuditEntry' AND stale = 0 \
+             AND CASE WHEN json_valid(content) THEN json_extract(content, '$.agent') END = ? \
+             ORDER BY created_at DESC LIMIT ?"
         )
-        .bind(format!("%\"agent\":\"{}\"", agent))
+        .bind(agent)
         .bind(limit)
         .fetch_all(&s.pool)
         .await
