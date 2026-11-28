@@ -4,6 +4,11 @@ use anyhow::Result;
 use std::str::FromStr;
 use uuid::Uuid;
 
+/// Raw `nodes` row: id, kind, address, project, component, title, content, created_at, updated_at, stale.
+type NodeRow = (String, String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, String, String, i64);
+/// Raw `governance_assessments` row as selected by `get_assessment_by_node`.
+type AssessmentRow = (String, Option<String>, Option<String>, Option<String>, Option<String>, String);
+
 pub async fn insert_node(pool: &SqlitePool, node: &Node) -> Result<()> {
     let stale = node.stale as i64;
     let created_at = node.created_at.to_rfc3339();
@@ -29,7 +34,7 @@ pub async fn insert_node(pool: &SqlitePool, node: &Node) -> Result<()> {
 }
 
 pub async fn get_node(pool: &SqlitePool, id: &str) -> Result<Node> {
-    let row: (String, String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, String, String, i64) =
+    let row: NodeRow =
         sqlx::query_as(
             "SELECT id, kind, address, project, component, title, content, created_at, updated_at, stale FROM nodes WHERE id = ?"
         )
@@ -226,7 +231,7 @@ pub async fn get_assessment_by_node(
     pool: &SqlitePool,
     node_id: &str,
 ) -> Result<Option<serde_json::Value>> {
-    let row: Option<(String, Option<String>, Option<String>, Option<String>, Option<String>, String)> =
+    let row: Option<AssessmentRow> =
         sqlx::query_as(
             "SELECT status, reversibility, impact, routing, notes, updated_at
              FROM governance_assessments
@@ -505,7 +510,7 @@ pub async fn get_context_node(
     path: &str,
     requester_role_level: i64,
 ) -> Result<Option<Node>> {
-    let row: Option<(String, String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, String, String, i64)> =
+    let row: Option<NodeRow> =
         sqlx::query_as(
             "SELECT id, kind, address, project, component, title, content, created_at, updated_at, stale
              FROM nodes
@@ -540,7 +545,7 @@ pub async fn list_context_nodes(
     project: &str,
     requester_role_level: i64,
 ) -> Result<Vec<Node>> {
-    let rows: Vec<(String, String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, String, String, i64)> =
+    let rows: Vec<NodeRow> =
         sqlx::query_as(
             "SELECT id, kind, address, project, component, title, content, created_at, updated_at, stale
              FROM nodes

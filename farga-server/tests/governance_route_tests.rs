@@ -55,7 +55,7 @@ async fn post_governance_returns_201_with_id() {
     assert_eq!(resp.status(), StatusCode::CREATED);
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert!(json["id"].as_str().map_or(false, |s| !s.is_empty()), "response must contain non-empty id");
+    assert!(json["id"].as_str().is_some_and(|s| !s.is_empty()), "response must contain non-empty id");
 }
 
 #[tokio::test]
