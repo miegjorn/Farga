@@ -271,9 +271,9 @@ Reads the `docs/` file tree synchronously:
 
 ### Librarian (`librarian.rs`)
 
-The librarian is a background task spawned at server startup (`tokio::spawn(run_librarian(pool))`). It polls the `governance_assessments` table every **60 seconds** for rows with `status = 'pending'` and, for each, calls the **Anthropic API** (`claude-sonnet-4-6`) to assess the associated `GovernanceContribution`. The LLM response — a `LibrarianVerdict` carrying `reversibility`, `impact`, `routing`, and `notes` — is written back to the assessment row, setting `status = 'assessed'`.
+The librarian is a background task spawned at server startup (`tokio::spawn(run_librarian(pool))`). It polls the `governance_assessments` table every **60 seconds** for rows with `status = 'pending'` and, for each, calls an LLM (default `claude-sonnet-4-6` via the Anthropic API; configurable with `LIBRARIAN_MODEL`) to assess the associated `GovernanceContribution`. The LLM response — a `LibrarianVerdict` carrying `reversibility`, `impact`, `routing`, and `notes` — is written back to the assessment row, setting `status = 'assessed'`.
 
-Requires the `ANTHROPIC_API_KEY` environment variable. If the key is absent the assessment cycle logs an error and continues; the server starts normally but no automatic assessments are produced.
+Requires `ANTHROPIC_API_KEY`, or `XAI_API_KEY` when `LIBRARIAN_MODEL` starts with `grok` or `xai` (routed to the xAI API). If the key is absent the assessment cycle logs an error and continues; the server starts normally but no automatic assessments are produced.
 
 ---
 
@@ -662,7 +662,9 @@ Currently prints a not-yet-implemented notice. Full implementation scheduled for
 | `FARGA_DB` | `farga.db` | Path to the SQLite database file (created if absent, via `mode=rwc`) |
 | `FARGA_DOCS` | `docs` | Path to the foundation file tree root |
 | `FARGA_PORT` | `7500` | TCP port the server listens on |
-| `ANTHROPIC_API_KEY` | *(none)* | **Required for the librarian subsystem.** The server starts without it, but no automatic governance assessments are produced until it is set. |
+| `LIBRARIAN_MODEL` | `claude-sonnet-4-6` | Model for librarian assessments. Names starting with `grok`/`xai` use the xAI API and need `XAI_API_KEY`. |
+| `XAI_API_KEY` | *(none)* | Required only when `LIBRARIAN_MODEL` is a grok/xai model. |
+| `ANTHROPIC_API_KEY` | *(none)* | **Required for the librarian subsystem with Claude models.** The server starts without it, but no automatic governance assessments are produced until it is set. |
 
 The full `farga.toml` configuration (optimizer budget, code host, Gardian URL, webhook secret) is defined in the design spec and targeted for v0.2.0 when the optimizer agent is fully wired.
 

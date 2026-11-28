@@ -98,9 +98,10 @@ Definitions:
         projects = projects,
     );
 
-    let model = "claude-sonnet-4-6"; // support grok via xAI for intermingling
+    let model_name = librarian_model();
+    let model = model_name.as_str();
 
-    if model.starts_with("grok") || model.starts_with("xai") {
+    if is_xai_model(model) {
         let api_key = std::env::var("XAI_API_KEY").map_err(|_| anyhow::anyhow!("XAI_API_KEY not set"))?;
         let body = serde_json::json!({
             "model": model,
@@ -159,6 +160,22 @@ Definitions:
     Ok(verdict)
 }
 
+const DEFAULT_LIBRARIAN_MODEL: &str = "claude-sonnet-4-6";
+
+/// Model used for assessments: `LIBRARIAN_MODEL` env var, or the Claude default.
+/// Models starting with `grok` / `xai` are routed to the xAI API.
+fn librarian_model() -> String {
+    std::env::var("LIBRARIAN_MODEL")
+        .ok()
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| DEFAULT_LIBRARIAN_MODEL.to_string())
+}
+
+fn is_xai_model(model: &str) -> bool {
+    model.starts_with("grok") || model.starts_with("xai")
+}
+
 async fn update_assessment(
     pool: &SqlitePool,
     node_id: &str,
@@ -189,6 +206,13 @@ async fn update_assessment(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xai_models_are_detected() {
+        assert!(is_xai_model("grok-4"));
+        assert!(is_xai_model("xai-foo"));
+        assert!(!is_xai_model(DEFAULT_LIBRARIAN_MODEL));
+    }
 
     #[test]
     fn librarian_verdict_deserializes_correctly() {
