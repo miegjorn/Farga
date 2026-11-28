@@ -1,6 +1,6 @@
 use axum::{extract::{Path, State}, http::StatusCode, Json};
 use farga_core::types::{Artifact, Node, NodeKind};
-use crate::{db::insert_node, state::AppState};
+use crate::{db::insert_node, optimizer::spawn_lint, state::AppState};
 
 pub async fn post_artifact(
     State(s): State<AppState>,
@@ -15,6 +15,7 @@ pub async fn post_artifact(
     if insert_node(&s.pool, &node).await.is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR;
     }
+    spawn_lint(&s, &node.id);
     StatusCode::CREATED
 }
 

@@ -1,7 +1,7 @@
 use axum::{extract::{Query, State}, http::StatusCode, Json};
 use farga_core::types::{Node, NodeKind, Signal};
 use serde::Deserialize;
-use crate::{db::insert_node, state::AppState};
+use crate::{db::insert_node, optimizer::spawn_lint, state::AppState};
 
 #[derive(Deserialize)]
 pub struct WriteSignalsReq {
@@ -19,6 +19,7 @@ pub async fn post_signals(
             tracing::error!("insert signal failed: {}", e);
             return StatusCode::INTERNAL_SERVER_ERROR;
         }
+        spawn_lint(&s, &node.id);
     }
     StatusCode::CREATED
 }

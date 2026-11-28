@@ -26,6 +26,10 @@ async fn main() -> anyhow::Result<()> {
     let librarian_pool = pool.clone();
     tokio::spawn(librarian::run_librarian(librarian_pool));
 
+    if optimizer::sweep_enabled() {
+        tokio::spawn(optimizer::run_sweep_loop(pool.clone()));
+    }
+
     let state = AppState {
         pool,
         docs: Arc::new(DocsTree::new(PathBuf::from(docs_path))),
