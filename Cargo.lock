@@ -527,6 +527,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sqlx",
+ "subtle",
  "tempfile",
  "tokio",
  "tower 0.4.13",

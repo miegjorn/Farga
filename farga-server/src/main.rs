@@ -1,3 +1,4 @@
+mod auth;
 mod db;
 mod docs;
 mod librarian;
@@ -31,7 +32,9 @@ async fn main() -> anyhow::Result<()> {
         docs: Arc::new(DocsTree::new(PathBuf::from(docs_path))),
     };
 
-    let app = routes::router(state);
+    let auth = auth::AuthConfig::from_env()?;
+    tracing::info!("write auth: {:?}", auth);
+    let app = routes::router_with_auth(state, auth);
     let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{}", port)).await?;
     tracing::info!("farga-server listening on :{}", port);
     axum::serve(listener, app).await?;
