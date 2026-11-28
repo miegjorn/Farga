@@ -679,6 +679,8 @@ Currently prints a not-yet-implemented notice. Full implementation scheduled for
 | `FARGA_AUTH_MODE` | `off` | `off` leaves all routes open (legacy behaviour). `enforce` requires `Authorization: Bearer <token>` on every write route; missing or wrong token returns `401`. Any other value aborts startup. |
 | `FARGA_WRITE_TOKEN` | *(none)* | Expected bearer token for writes. Required when `FARGA_AUTH_MODE=enforce` (unless `FARGA_WRITE_TOKEN_FILE` is set). Never logged. |
 | `FARGA_WRITE_TOKEN_FILE` | *(none)* | Path to a file containing the token (surrounding whitespace trimmed, e.g. a mounted secret). Takes precedence over `FARGA_WRITE_TOKEN`. |
+| `FARGA_WRITE_TOKEN_PREVIOUS` | *(none)* | Optional second accepted token, for zero-downtime rotation (see below). Ignored when blank or equal to the current token. Never enables enforcement on its own. |
+| `FARGA_WRITE_TOKEN_PREVIOUS_FILE` | *(none)* | Path to a file with the previous token; takes precedence over `FARGA_WRITE_TOKEN_PREVIOUS`. An empty file means "no previous token"; an unreadable file aborts startup. |
 | `ANTHROPIC_API_KEY` | *(none)* | **Required for the librarian subsystem.** The server starts without it, but no automatic governance assessments are produced until it is set. |
 
 The full `farga.toml` configuration (optimizer budget, code host, Gardian URL, webhook secret) is defined in the design spec and targeted for v0.2.0 when the optimizer agent is fully wired.
@@ -708,6 +710,14 @@ Rollout order (issue #19):
 4. Set `FARGA_AUTH_MODE=enforce` with `FARGA_WRITE_TOKEN_FILE` (or `FARGA_WRITE_TOKEN`) on Farga.
 
 Flipping to `enforce` before step 3 completes will make un-updated callers receive `401`.
+
+#### Rotating the write token
+
+1. Set `FARGA_WRITE_TOKEN_PREVIOUS[_FILE]` to the old token and `FARGA_WRITE_TOKEN[_FILE]` to the new one, then restart Farga. Both tokens are now accepted.
+2. Roll the callers over to the new token.
+3. Remove `FARGA_WRITE_TOKEN_PREVIOUS[_FILE]` (or empty the file) and restart. The old token is now rejected.
+
+A rejected request returns the same `401` whichever token was presented or how close it was; nothing indicates which of the two tokens matched. The previous token is never logged (startup only logs that one is configured).
 
 ---
 
