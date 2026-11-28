@@ -676,6 +676,9 @@ Currently prints a not-yet-implemented notice. Full implementation scheduled for
 | `FARGA_DB` | `farga.db` | Path to the SQLite database file (created if absent, via `mode=rwc`) |
 | `FARGA_DOCS` | `docs` | Path to the foundation file tree root |
 | `FARGA_PORT` | `7500` | TCP port the server listens on |
+| `FARGA_AUTH_MODE` | `off` | `off` leaves all routes open (legacy behaviour). `enforce` requires `Authorization: Bearer <token>` on every write route; missing or wrong token returns `401`. Any other value aborts startup. |
+| `FARGA_WRITE_TOKEN` | *(none)* | Expected bearer token for writes. Required when `FARGA_AUTH_MODE=enforce` (unless `FARGA_WRITE_TOKEN_FILE` is set). Never logged. |
+| `FARGA_WRITE_TOKEN_FILE` | *(none)* | Path to a file containing the token (surrounding whitespace trimmed, e.g. a mounted secret). Takes precedence over `FARGA_WRITE_TOKEN`. |
 | `ANTHROPIC_API_KEY` | *(none)* | **Required for the librarian subsystem.** The server starts without it, but no automatic governance assessments are produced until it is set. |
 
 The full `farga.toml` configuration (optimizer budget, code host, Gardian URL, webhook secret) is defined in the design spec and targeted for v0.2.0 when the optimizer agent is fully wired.
@@ -688,6 +691,23 @@ FARGA_DOCS=/var/farga/docs \
 FARGA_PORT=7500 \
 farga-server
 ```
+
+### Write authentication
+
+In `enforce` mode the token is compared in constant time. Protected: every non-GET/HEAD/OPTIONS request (`POST /signals`, `/artifacts`, `/audit`, `/governance`, `/governance/decisions`, and `PUT`/`PATCH`/`DELETE /kv/*`), plus `POST /mcp` calls to any tool other than the read-only ones (`read_context`, `search_signals`, `list_projects`, `read_context_node`, `list_context_nodes`, `resolve_reference`, `get_discipline`); `write_signal`, `write_artifact`, `write_context_node`, etc. require the token. Unknown tools also require it.
+
+A rejected `/mcp` write returns a plain HTTP `401` (with `WWW-Authenticate: Bearer`), not a JSON-RPC error object; MCP clients must be configured to send the `Authorization` header. Unauthenticated `/mcp` bodies larger than 2 MiB are rejected with `413`. The server also checks the auth configuration first at startup, so a bad `FARGA_AUTH_MODE` or a missing token aborts before the database is opened.
+
+**Read routes stay open** (all `GET`s, `/health`, MCP `initialize`/`tools/list` and read tools). This is intentional for now: reads are cluster-internal. Authenticating reads is a separate decision.
+
+Rollout order (issue #19):
+
+1. Gardian adds the `farga_write` capability.
+2. Caissa mints the token at deploy time and hands it to the callers (nervi provisioner Job, SRE sensor, Caissa reporter, Guilhem, component agents).
+3. Callers send `Authorization: Bearer <token>` on writes (harmless while Farga is still in `off` mode).
+4. Set `FARGA_AUTH_MODE=enforce` with `FARGA_WRITE_TOKEN_FILE` (or `FARGA_WRITE_TOKEN`) on Farga.
+
+Flipping to `enforce` before step 3 completes will make un-updated callers receive `401`.
 
 ---
 

@@ -2,11 +2,15 @@ mod librarian;
 
 use std::{path::PathBuf, sync::Arc};
 use sqlx::sqlite::SqlitePoolOptions;
-use farga_server::{docs::DocsTree, optimizer, routes, state::AppState};
+use farga_server::{auth, docs::DocsTree, optimizer, routes, state::AppState};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
+
+    // Fail fast on a bad auth config, before touching the database or spawning tasks.
+    let auth = auth::AuthConfig::from_env()?;
+    tracing::info!("write auth: {:?}", auth);
 
     let db_path = std::env::var("FARGA_DB").unwrap_or("farga.db".into());
     let docs_path = std::env::var("FARGA_DOCS").unwrap_or("docs".into());
@@ -29,7 +33,7 @@ async fn main() -> anyhow::Result<()> {
         docs: Arc::new(DocsTree::new(PathBuf::from(docs_path))),
     };
 
-    let app = routes::router(state);
+    let app = routes::router_with_auth(state, auth);
     let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{}", port)).await?;
     tracing::info!("farga-server listening on :{}", port);
     axum::serve(listener, app).await?;

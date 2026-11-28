@@ -7,9 +7,15 @@ pub mod mcp;
 pub mod signals;
 
 use axum::{routing::{get, post}, Router};
-use crate::state::AppState;
+use crate::{auth::{require_write_auth, AuthConfig}, state::AppState};
 
+/// Router with authentication off (all routes open).
 pub fn router(state: AppState) -> Router {
+    router_with_auth(state, AuthConfig::Off)
+}
+
+/// Router with write-route auth per `auth` (see `crate::auth`).
+pub fn router_with_auth(state: AppState, auth: AuthConfig) -> Router {
     Router::new()
         .route("/health", axum::routing::get(|| async { "ok" }))
         // MCP server — agents call this
@@ -37,5 +43,6 @@ pub fn router(state: AppState) -> Router {
             .put(kv::put_kv)
             .delete(kv::delete_kv_handler)
             .patch(kv::patch_kv_handler))
+        .layer(axum::middleware::from_fn_with_state(auth, require_write_auth))
         .with_state(state)
 }

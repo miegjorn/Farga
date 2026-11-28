@@ -1,0 +1,173 @@
+use axum::{body::Body, http::{Request, StatusCode}};
+use farga_server::{auth::AuthConfig, docs::DocsTree, routes, state::AppState};
+use sqlx::SqlitePool;
+use std::{path::PathBuf, sync::Arc};
+use tower::ServiceExt;
+
+const TOKEN: &str = "s3cret-token";
+
+async fn app(auth: AuthConfig) -> axum::Router {
+    let pool = SqlitePool::connect(":memory:").await.unwrap();
+    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    let state = AppState {
+        pool,
+        docs: Arc::new(DocsTree::new(PathBuf::from("/tmp/farga-auth-test-docs"))),
+    };
+    routes::router_with_auth(state, auth)
+}
+
+fn req(method: &str, uri: &str, body: &str, token: Option<&str>) -> Request<Body> {
+    let mut b = Request::builder().method(method).uri(uri).header("content-type", "application/json");
+    if let Some(t) = token {
+        b = b.header("authorization", t);
+    }
+    b.body(Body::from(body.to_string())).unwrap()
+}
+
+const SIGNAL: &str = r#"{"project":"p","signals":[{"project":"p","content":"c","source":"s"}]}"#;
+const AUDIT: &str = r#"{}"#;
+
+async fn status(app: &axum::Router, r: Request<Body>) -> StatusCode {
+    app.clone().oneshot(r).await.unwrap().status()
+}
+
+#[tokio::test]
+async fn enforce_rejects_missing_token() {
+    let app = app(AuthConfig::enforce(TOKEN)).await;
+    assert_eq!(status(&app, req("POST", "/signals", SIGNAL, None)).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(status(&app, req("POST", "/artifacts", "{}", None)).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(status(&app, req("POST", "/audit", AUDIT, None)).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(status(&app, req("POST", "/governance", "{}", None)).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(status(&app, req("PUT", "/kv/ns/k", r#"{"value":1}"#, None)).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(status(&app, req("DELETE", "/kv/ns/k", "", None)).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(status(&app, req("PATCH", "/kv/ns/k", "{}", None)).await, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn enforce_rejects_wrong_token() {
+    let app = app(AuthConfig::enforce(TOKEN)).await;
+    for h in ["Bearer nope", "Bearer s3cret-token-extra", "Bearer s3cret", "Basic s3cret-token", "s3cret-token", "Bearer "] {
+        assert_eq!(status(&app, req("POST", "/signals", SIGNAL, Some(h))).await, StatusCode::UNAUTHORIZED, "{h}");
+    }
+}
+
+#[tokio::test]
+async fn enforce_accepts_right_token() {
+    let app = app(AuthConfig::enforce(TOKEN)).await;
+    let h = format!("Bearer {TOKEN}");
+    assert_eq!(status(&app, req("POST", "/signals", SIGNAL, Some(&h))).await, StatusCode::CREATED);
+    assert_eq!(status(&app, req("PUT", "/kv/ns/k", r#"{"value":{"a":1}}"#, Some(&h))).await, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn off_mode_unchanged() {
+    let app = app(AuthConfig::Off).await;
+    assert_eq!(status(&app, req("POST", "/signals", SIGNAL, None)).await, StatusCode::CREATED);
+    assert_eq!(status(&app, req("PUT", "/kv/ns/k", r#"{"value":1}"#, None)).await, StatusCode::NO_CONTENT);
+    // a token sent in off mode is ignored
+    assert_eq!(status(&app, req("POST", "/signals", SIGNAL, Some("Bearer whatever"))).await, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn reads_stay_open_in_enforce_mode() {
+    let app = app(AuthConfig::enforce(TOKEN)).await;
+    assert_eq!(status(&app, req("GET", "/health", "", None)).await, StatusCode::OK);
+    assert_eq!(status(&app, req("GET", "/signals/recent?project=p", "", None)).await, StatusCode::OK);
+    assert_eq!(status(&app, req("GET", "/audit", "", None)).await, StatusCode::OK);
+    assert_eq!(status(&app, req("GET", "/kv/ns/k", "", None)).await, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn mcp_write_tools_need_token_read_tools_do_not() {
+    let app = app(AuthConfig::enforce(TOKEN)).await;
+    let write = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"write_signal","arguments":{"project":"p","content":"c"}}}"#;
+    assert_eq!(status(&app, req("POST", "/mcp", write, None)).await, StatusCode::UNAUTHORIZED);
+    let h = format!("Bearer {TOKEN}");
+    assert_eq!(status(&app, req("POST", "/mcp", write, Some(&h))).await, StatusCode::OK);
+    let list = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
+    assert_eq!(status(&app, req("POST", "/mcp", list, None)).await, StatusCode::OK);
+    let read = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_projects","arguments":{}}}"#;
+    assert_eq!(status(&app, req("POST", "/mcp", read, None)).await, StatusCode::OK);
+    let batch = format!("[{list},{write}]");
+    assert_eq!(status(&app, req("POST", "/mcp", &batch, None)).await, StatusCode::UNAUTHORIZED);
+}
+
+const ADMIN: &str = "Bearer s3cret-token";
+
+fn call(name: &str) -> String {
+    format!(r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{name}","arguments":{{}}}}}}"#)
+}
+
+/// Pin MCP_READ_TOOLS to the real tool list: every entry must exist, and every
+/// tool not in the allowlist must demand the token.
+#[tokio::test]
+async fn mcp_read_allowlist_matches_real_tool_list() {
+    use farga_server::auth::MCP_READ_TOOLS;
+    let app = app(AuthConfig::enforce(TOKEN)).await;
+    let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+    let resp = app.clone().oneshot(req("POST", "/mcp", list, None)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let names: Vec<String> = v["result"]["tools"]
+        .as_array()
+        .expect("tools/list result")
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect();
+    assert!(!names.is_empty());
+    for r in MCP_READ_TOOLS {
+        assert!(names.iter().any(|n| n == r), "MCP_READ_TOOLS entry '{r}' is not a real tool");
+    }
+    for n in &names {
+        let st = status(&app, req("POST", "/mcp", &call(n), None)).await;
+        if MCP_READ_TOOLS.contains(&n.as_str()) {
+            assert_ne!(st, StatusCode::UNAUTHORIZED, "read tool {n} should be open");
+        } else {
+            assert_eq!(st, StatusCode::UNAUTHORIZED, "write tool {n} must need the token");
+        }
+    }
+}
+
+#[tokio::test]
+async fn mcp_fails_closed_on_odd_bodies() {
+    let app = app(AuthConfig::enforce(TOKEN)).await;
+    for body in [
+        "not json",
+        "",
+        "[]garbage",
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"no_such_tool"}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":5}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call"}"#,
+    ] {
+        assert_eq!(status(&app, req("POST", "/mcp", body, None)).await, StatusCode::UNAUTHORIZED, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn mcp_batch_with_write_and_valid_token_passes_auth() {
+    let app = app(AuthConfig::enforce(TOKEN)).await;
+    let batch = format!("[{},{}]", call("list_projects"), call("write_signal"));
+    assert_eq!(status(&app, req("POST", "/mcp", &batch, None)).await, StatusCode::UNAUTHORIZED);
+    // With the token the middleware lets it through (the handler may still reject a batch; just not with 401).
+    assert_ne!(status(&app, req("POST", "/mcp", &batch, Some(ADMIN))).await, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn mcp_oversized_unauthenticated_body_is_rejected() {
+    let app = app(AuthConfig::enforce(TOKEN)).await;
+    let big = format!(r#"{{"method":"tools/list","pad":"{}"}}"#, "a".repeat(3 * 1024 * 1024));
+    assert_eq!(status(&app, req("POST", "/mcp", &big, None)).await, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn kv_patch_and_delete_with_valid_token() {
+    let app = app(AuthConfig::enforce(TOKEN)).await;
+    assert_eq!(status(&app, req("PUT", "/kv/ns/k", r#"{"value":{"a":1}}"#, Some(ADMIN))).await, StatusCode::NO_CONTENT);
+    for (m, body) in [("PATCH", r#"{"value":{"a":2}}"#), ("DELETE", "")] {
+        assert_eq!(status(&app, req(m, "/kv/ns/k", body, None)).await, StatusCode::UNAUTHORIZED, "{m} no token");
+        let st = status(&app, req(m, "/kv/ns/k", body, Some(ADMIN))).await;
+        assert!(st.is_success(), "{m} with token gave {st}");
+    }
+}
