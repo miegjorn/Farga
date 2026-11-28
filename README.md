@@ -561,6 +561,14 @@ ALTER TABLE nodes ADD COLUMN expires_at TEXT NULL;
 
 Adds an `expires_at` timestamp (RFC 3339) to `nodes`. `NULL` means no expiry. Used exclusively by `NodeKind = 'KV'` rows to back the TTL-aware [KV store endpoints](#kv-store-endpoints); `GET`/`DELETE`/`PATCH` ignore any row whose `expires_at` is in the past. Backwards-compatible — existing rows default to `NULL`.
 
+### migration 005 — context nodes (role-scoped access)
+
+```sql
+ALTER TABLE nodes ADD COLUMN read_role_level INTEGER NOT NULL DEFAULT 0;
+```
+
+Adds role-level filtering to the context graph. `read_role_level` restricts a node's visibility to requesters at or above that level (`read_role_level <= requester_level`). Levels: `0` = component, `1` = architect, `2` = org, `3` = human. Existing rows default to `0`, so they stay readable by every agent. Used by `ContextNode` rows: the `read_context` MCP tool maps its `role` argument to a level (unknown or absent roles resolve to `0`) and only returns nodes the requester may read.
+
 ---
 
 ## Optimizer Agent
