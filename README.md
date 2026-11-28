@@ -711,6 +711,21 @@ Rollout order (issue #19):
 
 Flipping to `enforce` before step 3 completes will make un-updated callers receive `401`.
 
+#### Checking callers before enforcing (`GET /auth/status`)
+
+In `off` mode Farga never blocks anything, but it counts the writes that `enforce` would reject (the same rule: non-GET/HEAD/OPTIONS requests, plus `/mcp` `tools/call` of a non-read tool) and logs them at most once per minute per `METHOD route`, method and route template only, never any token material. `GET /auth/status` (unauthenticated, read-only; `/health` is unchanged) returns:
+
+```json
+{"mode":"off","check":"presence","would_reject_total":0,"mcp_uninspected_total":0,"by_route":{},"max_tracked_routes":64}
+```
+
+- `check` is `"token"` when a current `FARGA_WRITE_TOKEN[_FILE]` is also configured while `FARGA_AUTH_MODE=off` (validity is checked, so a caller with a *wrong* token is counted), otherwise `"presence"` (only a missing/empty bearer header is counted). An unreadable token file in `off` mode is ignored, never fatal.
+- `by_route` is capped at 64 distinct `METHOD route` keys (routes use the matched template, e.g. `PUT /kv/*path`); further ones are summed under `other`, so it cannot be used to grow memory.
+- `mcp_uninspected_total` counts unauthenticated `/mcp` writes whose body was not inspected (no `Content-Length`, or larger than 2 MiB); they are passed through untouched and are not in `would_reject_total`, so treat a non-zero value as "not yet proven".
+- In `enforce` mode the endpoint reports `"mode":"enforce"` and `would_reject_total` stays 0.
+
+Roll out by deploying with `off`, waiting until `would_reject_total` stays at 0 (and `mcp_uninspected_total` is 0) over a representative window, then switching to `enforce`.
+
 #### Rotating the write token
 
 1. Set `FARGA_WRITE_TOKEN_PREVIOUS[_FILE]` to the old token and `FARGA_WRITE_TOKEN[_FILE]` to the new one, then restart Farga. Both tokens are now accepted.

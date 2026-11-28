@@ -1,6 +1,7 @@
 //! Bearer-token authentication for write routes (issue #19).
 //!
-//! `FARGA_AUTH_MODE=off` (default) leaves every route open. In `enforce` mode
+//! `FARGA_AUTH_MODE=off` (default) leaves every route open (and, for rollout, counts the
+//! requests that `enforce` would reject; see [`AuthStats`] and `GET /auth/status`). In `enforce` mode
 //! every mutating request (anything other than GET/HEAD/OPTIONS) must carry
 //! `Authorization: Bearer <token>`. Read routes and `/health` stay open.
 //! `POST /mcp` is JSON-RPC: only `tools/call` of a non-read tool needs the token.
@@ -8,12 +9,19 @@
 
 use axum::{
     body::{to_bytes, Body},
-    extract::{Request, State},
+    extract::{MatchedPath, Request, State},
     http::{header, Method, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
 use subtle::ConstantTimeEq;
 
 /// MCP tools that only read. Any other tool (or an unknown one) needs the token.
@@ -33,7 +41,10 @@ const MCP_BODY_LIMIT: usize = 2 * 1024 * 1024;
 
 #[derive(Clone)]
 pub enum AuthConfig {
+    /// Nothing enforced. Would-reject counting only checks that a bearer header is present.
     Off,
+    /// Nothing enforced, but a token is configured so the would-reject count can check validity.
+    Observe(Arc<Vec<Vec<u8>>>),
     /// Accepted tokens: the current one first, then an optional previous one (rotation).
     Enforce(Arc<Vec<Vec<u8>>>),
 }
@@ -42,6 +53,7 @@ impl std::fmt::Debug for AuthConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             AuthConfig::Off => write!(f, "Off"),
+            AuthConfig::Observe(_) => write!(f, "Observe(<redacted>)"),
             AuthConfig::Enforce(_) => write!(f, "Enforce(<redacted>)"),
         }
     }
@@ -62,9 +74,17 @@ impl AuthConfig {
         AuthConfig::Enforce(Arc::new(tokens))
     }
 
+    /// `"enforce"` or `"off"` (also for the observing variant).
+    pub fn mode_name(&self) -> &'static str {
+        match self {
+            AuthConfig::Enforce(_) => "enforce",
+            _ => "off",
+        }
+    }
+
     /// True when a previous (rotation) token is configured.
     pub fn has_previous(&self) -> bool {
-        matches!(self, AuthConfig::Enforce(t) if t.len() > 1)
+        matches!(self, AuthConfig::Enforce(t) | AuthConfig::Observe(t) if t.len() > 1)
     }
 
     /// Build from `FARGA_AUTH_MODE`, `FARGA_WRITE_TOKEN` / `FARGA_WRITE_TOKEN_FILE`.
@@ -98,7 +118,28 @@ impl AuthConfig {
         previous_file: Option<&str>,
     ) -> anyhow::Result<Self> {
         match mode.unwrap_or("off").trim().to_ascii_lowercase().as_str() {
-            "" | "off" => Ok(AuthConfig::Off),
+            "" | "off" => {
+                // Best effort and never fatal: off must behave as before. If a usable current
+                // token is configured, use it to make the would-reject count precise.
+                let read = |path: Option<&str>, inline: Option<&str>| -> Option<String> {
+                    let raw = match path {
+                        Some(p) => std::fs::read_to_string(p).ok(),
+                        None => inline.map(str::to_owned),
+                    }?;
+                    let t = raw.trim().to_owned();
+                    (!t.is_empty()).then_some(t)
+                };
+                match read(token_file, token) {
+                    Some(t) => {
+                        let prev = read(previous_file, previous);
+                        match AuthConfig::enforce_with_previous(&t, prev.as_deref()) {
+                            AuthConfig::Enforce(tokens) => Ok(AuthConfig::Observe(tokens)),
+                            other => Ok(other),
+                        }
+                    }
+                    None => Ok(AuthConfig::Off),
+                }
+            }
             "enforce" => {
                 let token = if let Some(path) = token_file {
                     std::fs::read_to_string(path)
@@ -172,13 +213,153 @@ fn unauthorized() -> Response {
         .into_response()
 }
 
-pub async fn require_write_auth(
-    State(cfg): State<AuthConfig>,
+/// Max distinct `METHOD route` keys tracked; further ones share the `other` bucket.
+pub const MAX_TRACKED_ROUTES: usize = 64;
+const MAX_KEY_LEN: usize = 96;
+/// Minimum gap between would-reject log lines for the same key.
+const LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Would-reject accounting for `off` mode. Memory is bounded: at most
+/// `MAX_TRACKED_ROUTES + 1` keys of at most `MAX_KEY_LEN` chars.
+#[derive(Default)]
+pub struct AuthStats {
+    would_reject_total: AtomicU64,
+    mcp_uninspected_total: AtomicU64,
+    routes: Mutex<HashMap<String, (u64, Option<Instant>)>>,
+}
+
+impl AuthStats {
+    /// Record one would-reject request. Returns the key to log (method + route only) if this
+    /// key has not been logged within [`LOG_INTERVAL`].
+    pub fn record_at(&self, method: &str, route: &str, now: Instant) -> Option<String> {
+        self.would_reject_total.fetch_add(1, Ordering::Relaxed);
+        let mut key: String = format!("{method} {route}").chars().take(MAX_KEY_LEN).collect();
+        let mut m = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+        if !m.contains_key(&key) && m.len() >= MAX_TRACKED_ROUTES {
+            key = "other".to_string();
+        }
+        let e = m.entry(key.clone()).or_insert((0, None));
+        e.0 += 1;
+        let due = e.1.is_none_or(|t| now.duration_since(t) >= LOG_INTERVAL);
+        if due {
+            e.1 = Some(now);
+            Some(key)
+        } else {
+            None
+        }
+    }
+
+    fn record(&self, method: &str, route: &str) {
+        if let Some(key) = self.record_at(method, route, Instant::now()) {
+            tracing::warn!("auth off: request would be rejected in enforce mode: {}", key);
+        }
+    }
+
+    pub fn snapshot(&self, cfg: &AuthConfig) -> serde_json::Value {
+        let m = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+        let by_route: serde_json::Map<String, serde_json::Value> =
+            m.iter().map(|(k, v)| (k.clone(), serde_json::json!(v.0))).collect();
+        serde_json::json!({
+            "mode": cfg.mode_name(),
+            // "token": validity checked against the configured token; "presence": only that a
+            // bearer header exists (off mode with no token configured).
+            "check": match cfg { AuthConfig::Observe(_) => "token", _ => "presence" },
+            "would_reject_total": self.would_reject_total.load(Ordering::Relaxed),
+            "mcp_uninspected_total": self.mcp_uninspected_total.load(Ordering::Relaxed),
+            "by_route": by_route,
+            "max_tracked_routes": MAX_TRACKED_ROUTES,
+        })
+    }
+}
+
+/// Middleware state: the auth config plus shared would-reject stats.
+#[derive(Clone)]
+pub struct AuthLayer {
+    pub cfg: AuthConfig,
+    pub stats: Arc<AuthStats>,
+}
+
+impl AuthLayer {
+    pub fn new(cfg: AuthConfig) -> Self {
+        Self { cfg, stats: Arc::new(AuthStats::default()) }
+    }
+}
+
+fn has_bearer(header_value: Option<&str>) -> bool {
+    let Some(v) = header_value else { return false };
+    let Some((scheme, token)) = v.split_once(' ') else { return false };
+    scheme.eq_ignore_ascii_case("bearer") && !token.trim().is_empty()
+}
+
+fn route_of(req: &Request) -> String {
+    req.extensions()
+        .get::<MatchedPath>()
+        .map(|m| m.as_str().to_owned())
+        .unwrap_or_else(|| req.uri().path().to_owned())
+}
+
+/// `off` mode: never blocks. Counts (and rate-limit logs) requests `enforce` would reject.
+async fn observe(
+    stats: &AuthStats,
+    tokens: Option<&[Vec<u8>]>,
     req: Request,
     next: Next,
 ) -> Response {
-    let AuthConfig::Enforce(expected) = cfg else {
+    if matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
         return next.run(req).await;
+    }
+    let provided = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let ok = match tokens {
+        Some(t) => token_matches_any(t, provided.as_deref()),
+        None => has_bearer(provided.as_deref()),
+    };
+    if ok {
+        return next.run(req).await;
+    }
+    let method = req.method().to_string();
+    let route = route_of(&req);
+    if req.uri().path() != "/mcp" {
+        stats.record(&method, &route);
+        return next.run(req).await;
+    }
+    // /mcp: only write tool calls would be rejected. Inspect the body only when its declared
+    // length is small; otherwise leave the request untouched and just note it.
+    let len = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok());
+    match len {
+        Some(n) if n <= MCP_BODY_LIMIT => {
+            let (parts, body) = req.into_parts();
+            let Ok(bytes) = to_bytes(body, MCP_BODY_LIMIT).await else {
+                return StatusCode::BAD_REQUEST.into_response();
+            };
+            if mcp_needs_auth(&bytes) {
+                stats.record(&method, &route);
+            }
+            next.run(Request::from_parts(parts, Body::from(bytes))).await
+        }
+        _ => {
+            stats.mcp_uninspected_total.fetch_add(1, Ordering::Relaxed);
+            next.run(req).await
+        }
+    }
+}
+
+pub async fn require_write_auth(
+    State(layer): State<AuthLayer>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let expected = match &layer.cfg {
+        AuthConfig::Off => return observe(&layer.stats, None, req, next).await,
+        AuthConfig::Observe(t) => return observe(&layer.stats, Some(t.as_slice()), req, next).await,
+        AuthConfig::Enforce(t) => t.clone(),
     };
     if matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
         return next.run(req).await;
@@ -239,7 +420,11 @@ mod tests {
     fn from_parts_modes() {
         assert!(matches!(AuthConfig::from_parts(None, None, None).unwrap(), AuthConfig::Off));
         assert!(matches!(AuthConfig::from_parts(Some(""), None, None).unwrap(), AuthConfig::Off));
-        assert!(matches!(AuthConfig::from_parts(Some(" OFF "), Some("x"), None).unwrap(), AuthConfig::Off));
+        // off + a usable token only makes the would-reject count precise; nothing is enforced
+        let c = AuthConfig::from_parts(Some(" OFF "), Some("x"), None).unwrap();
+        assert!(matches!(c, AuthConfig::Observe(_)) && c.mode_name() == "off");
+        // an unreadable token file must never make off fatal
+        assert!(matches!(AuthConfig::from_parts(Some("off"), None, Some("/nonexistent/t")).unwrap(), AuthConfig::Off));
         assert!(AuthConfig::from_parts(Some("enforce"), Some("tok"), None).is_ok());
         assert!(AuthConfig::from_parts(Some("Enforce"), Some("tok"), None).is_ok());
         assert!(AuthConfig::from_parts(Some("on"), Some("tok"), None).is_err());
@@ -313,6 +498,36 @@ mod tests {
         ));
         // ...and enforce still needs a current token
         assert!(AuthConfig::from_parts_rotating(Some("enforce"), None, None, Some("old"), None).is_err());
+    }
+
+    #[test]
+    fn stats_are_bounded_and_log_is_rate_limited() {
+        let st = AuthStats::default();
+        let t0 = Instant::now();
+        assert!(st.record_at("POST", "/signals", t0).is_some());
+        assert!(st.record_at("POST", "/signals", t0 + Duration::from_secs(5)).is_none());
+        assert!(st.record_at("POST", "/signals", t0 + Duration::from_secs(61)).is_some());
+        // a flood of distinct routes cannot grow the table past the cap (+ "other")
+        for i in 0..1000 {
+            st.record_at("POST", &format!("/x/{i}"), t0);
+        }
+        let snap = st.snapshot(&AuthConfig::Off);
+        let by = snap["by_route"].as_object().unwrap();
+        assert!(by.len() <= MAX_TRACKED_ROUTES + 1, "len {}", by.len());
+        assert!(by.contains_key("other"));
+        assert_eq!(snap["would_reject_total"], 1003);
+        // very long keys are truncated
+        st.record_at("POST", &"y".repeat(10_000), t0);
+        assert!(st.routes.lock().unwrap().keys().all(|k| k.chars().count() <= MAX_KEY_LEN));
+    }
+
+    #[test]
+    fn has_bearer_cases() {
+        assert!(has_bearer(Some("Bearer abc")));
+        assert!(has_bearer(Some("bearer abc")));
+        assert!(!has_bearer(Some("Bearer ")));
+        assert!(!has_bearer(Some("Basic abc")));
+        assert!(!has_bearer(None));
     }
 
     #[test]

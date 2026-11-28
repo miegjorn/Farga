@@ -17,7 +17,12 @@ async fn app(auth: AuthConfig) -> axum::Router {
 }
 
 fn req(method: &str, uri: &str, body: &str, token: Option<&str>) -> Request<Body> {
-    let mut b = Request::builder().method(method).uri(uri).header("content-type", "application/json");
+    // Real clients (and hyper) send Content-Length; oneshot does not add it.
+    let mut b = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json")
+        .header("content-length", body.len());
     if let Some(t) = token {
         b = b.header("authorization", t);
     }
@@ -209,4 +214,84 @@ async fn rejection_response_is_identical_for_all_failures() {
     }
     assert!(seen.windows(2).all(|w| w[0] == w[1]), "responses differ: {seen:?}");
     assert_eq!(seen[0].0, StatusCode::UNAUTHORIZED);
+}
+
+// ── off-mode would-reject accounting + GET /auth/status (#27) ─────────────────
+
+async fn get_json(app: &axum::Router, uri: &str) -> serde_json::Value {
+    let resp = app.clone().oneshot(req("GET", uri, "", None)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[tokio::test]
+async fn off_mode_counts_would_reject_without_blocking() {
+    let app = app(AuthConfig::Off).await;
+    // no header -> counted, still served exactly as before
+    assert_eq!(status(&app, req("POST", "/signals", SIGNAL, None)).await, StatusCode::CREATED);
+    assert_eq!(status(&app, req("PUT", "/kv/ns/k", r#"{"value":1}"#, None)).await, StatusCode::NO_CONTENT);
+    // any bearer present -> not counted (presence-only check without a configured token)
+    assert_eq!(status(&app, req("POST", "/signals", SIGNAL, Some("Bearer whatever"))).await, StatusCode::CREATED);
+    // reads are never counted
+    assert_eq!(status(&app, req("GET", "/health", "", None)).await, StatusCode::OK);
+    // MCP: a read tool is fine, a write tool without a header is counted
+    assert_ne!(status(&app, req("POST", "/mcp", &call("list_projects"), None)).await, StatusCode::UNAUTHORIZED);
+    assert_ne!(status(&app, req("POST", "/mcp", &call("write_signal"), None)).await, StatusCode::UNAUTHORIZED);
+
+    let st = get_json(&app, "/auth/status").await;
+    assert_eq!(st["mode"], "off");
+    assert_eq!(st["check"], "presence");
+    assert_eq!(st["would_reject_total"], 3);
+    assert_eq!(st["by_route"]["POST /signals"], 1);
+    assert_eq!(st["by_route"]["PUT /kv/*path"], 1);
+    assert_eq!(st["by_route"]["POST /mcp"], 1);
+}
+
+#[tokio::test]
+async fn off_mode_with_configured_token_checks_validity() {
+    let cfg = AuthConfig::from_parts(Some("off"), Some(TOKEN), None).unwrap();
+    let app = app(cfg).await;
+    assert_eq!(status(&app, req("POST", "/signals", SIGNAL, Some("Bearer wrong"))).await, StatusCode::CREATED);
+    assert_eq!(status(&app, req("POST", "/signals", SIGNAL, Some(ADMIN))).await, StatusCode::CREATED);
+    let st = get_json(&app, "/auth/status").await;
+    assert_eq!(st["check"], "token");
+    assert_eq!(st["would_reject_total"], 1);
+    // the token itself is never exposed
+    assert!(!st.to_string().contains(TOKEN));
+}
+
+#[tokio::test]
+async fn auth_status_in_enforce_mode_reports_zero_and_no_token() {
+    let app = app(AuthConfig::enforce_with_previous(TOKEN, Some("old-secret"))).await;
+    assert_eq!(status(&app, req("POST", "/signals", SIGNAL, None)).await, StatusCode::UNAUTHORIZED);
+    let st = get_json(&app, "/auth/status").await;
+    assert_eq!(st["mode"], "enforce");
+    assert_eq!(st["would_reject_total"], 0);
+    let s = st.to_string();
+    assert!(!s.contains(TOKEN) && !s.contains("old-secret"));
+}
+
+#[tokio::test]
+async fn off_mode_route_table_is_bounded() {
+    let app = app(AuthConfig::Off).await;
+    for i in 0..200 {
+        let _ = status(&app, req("POST", &format!("/nope/{i}"), "{}", None)).await;
+    }
+    let st = get_json(&app, "/auth/status").await;
+    // (the exact bound is unit-tested in auth.rs; here: whatever the router does with
+    // unmatched paths, the table stays capped)
+    assert!(st["by_route"].as_object().unwrap().len() <= 65);
+}
+
+#[tokio::test]
+async fn off_mode_oversized_mcp_body_is_left_untouched() {
+    let app = app(AuthConfig::Off).await;
+    let big = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list","pad":"{}"}}"#, "a".repeat(3 * 1024 * 1024));
+    // Not inspected: the middleware passes it through untouched (the handler's own Json
+    // limit may still answer 413, as before this change) and only notes it.
+    let _ = status(&app, req("POST", "/mcp", &big, None)).await;
+    let st = get_json(&app, "/auth/status").await;
+    assert_eq!(st["would_reject_total"], 0);
+    assert_eq!(st["mcp_uninspected_total"], 1);
 }
