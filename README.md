@@ -316,7 +316,7 @@ Context endpoints serve the `docs/` file tree directly. The path segment `:proje
 }
 ```
 
-Each signal is stored as a `Signal` node. Returns `201 Created` on success.
+Each signal is stored as a `Signal` node, including its `source`. Returns `201 Created` on success.
 
 **GET /signals/recent** — query parameters:
 
@@ -325,7 +325,7 @@ Each signal is stored as a `Signal` node. Returns `201 Created` on success.
 | `project` | Yes | Project identifier |
 | `since` | No | Time window, e.g. `24h` |
 
-Returns a JSON array of `Signal` objects. The server returns the 100 most recent non-stale `Signal` nodes for the project, ordered newest-first.
+Returns a JSON array of `{project, content, source, created_at}` objects. The server returns the 100 most recent non-stale `Signal` nodes for the project, ordered newest-first. `source` is the writer-supplied label stored at write time, cleaned to the strict allowlist `[A-Za-z0-9._:/@-]` (no spaces; anything else becomes `-`; input is trimmed; max 64 chars) and cleaned again on read. **It is a self-declared, unauthenticated label, not an identity**: any writer holding the write token can claim `sre-watcher`, `farga`, `unknown` or `<component>-dispatch-ack`, so consumers must never trust it for decisions. `"unknown"` is the sentinel for `NULL` (signals written before migration 006, or a source that cleaned to nothing). `created_at` is the RFC 3339 creation time. Both `POST /signals` and the MCP `write_signal` tool (`source` defaults to `agent`) persist `source`. The extra `created_at` field is additive: clients that deserialize into `Signal` ignore it.
 
 ### Artifact endpoints
 
@@ -568,6 +568,14 @@ ALTER TABLE nodes ADD COLUMN read_role_level INTEGER NOT NULL DEFAULT 0;
 ```
 
 Adds role-level filtering to the context graph. `read_role_level` restricts a node's visibility to requesters at or above that level (`read_role_level <= requester_level`). Levels: `0` = component, `1` = architect, `2` = org, `3` = human. Existing rows default to `0`, so they stay readable by every agent. Used by `ContextNode` rows: the `read_context` MCP tool maps its `role` argument to a level (unknown or absent roles resolve to `0`) and only returns nodes the requester may read.
+
+### migration 006 — signal source
+
+```sql
+ALTER TABLE nodes ADD COLUMN source TEXT NULL;
+```
+
+Persists the writer-supplied `source` of a node (a self-declared label, not an identity; see the signal endpoints above for its allowlist and `"unknown"` sentinel). Before this, `POST /signals` and the MCP `write_signal` tool accepted `source` but dropped it, and `GET /signals/recent` returned a hardcoded `"farga"`, so a signal could not be attributed to its writer. The column is nullable with no default, so the migration is purely additive and instant on an existing database; existing rows stay `NULL` and read back as `"unknown"` (covered by `migration_006_upgrades_an_existing_database`). Note: like 004 and 005, rolling back to an image older than this migration crash-loops at startup (sqlx sees an applied version it does not know), so roll forward instead.
 
 ---
 

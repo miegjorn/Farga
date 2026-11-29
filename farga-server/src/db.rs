@@ -9,14 +9,37 @@ type NodeRow = (String, String, Option<String>, Option<String>, Option<String>, 
 /// Raw `governance_assessments` row as selected by `get_assessment_by_node`.
 type AssessmentRow = (String, Option<String>, Option<String>, Option<String>, Option<String>, String);
 
+/// Max stored length of a node's writer-supplied `source`.
+pub const MAX_SOURCE_LEN: usize = 64;
+
+/// Sanitise a client-supplied `source` label. It is untrusted, self-declared data that
+/// agents ingest and the CLI prints, so the charset is a strict allowlist
+/// `[A-Za-z0-9._:/@-]` with no spaces (anything else, including whitespace inside the label,
+/// becomes `-`). Input is trimmed first and the result truncated to [`MAX_SOURCE_LEN`].
+/// Empty after trimming => `None`.
+pub fn clean_source(s: &str) -> Option<String> {
+    let c: String = s
+        .trim()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '@' | '-') { c } else { '-' })
+        .take(MAX_SOURCE_LEN)
+        .collect();
+    (!c.is_empty()).then_some(c)
+}
+
 pub async fn insert_node(pool: &SqlitePool, node: &Node) -> Result<()> {
+    insert_node_with_source(pool, node, None).await
+}
+
+/// Insert a node, also persisting the (already cleaned) writer `source`.
+pub async fn insert_node_with_source(pool: &SqlitePool, node: &Node, source: Option<&str>) -> Result<()> {
     let stale = node.stale as i64;
     let created_at = node.created_at.to_rfc3339();
     let updated_at = node.updated_at.to_rfc3339();
     let kind = node.kind.as_str().to_string();
     sqlx::query(
-        "INSERT INTO nodes (id, kind, address, project, component, title, content, created_at, updated_at, stale)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        "INSERT INTO nodes (id, kind, address, project, component, title, content, created_at, updated_at, stale, source)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     )
     .bind(&node.id)
     .bind(&kind)
@@ -28,6 +51,7 @@ pub async fn insert_node(pool: &SqlitePool, node: &Node) -> Result<()> {
     .bind(&created_at)
     .bind(&updated_at)
     .bind(stale)
+    .bind(source)
     .execute(pool)
     .await?;
     Ok(())
