@@ -9,14 +9,34 @@ type NodeRow = (String, String, Option<String>, Option<String>, Option<String>, 
 /// Raw `governance_assessments` row as selected by `get_assessment_by_node`.
 type AssessmentRow = (String, Option<String>, Option<String>, Option<String>, Option<String>, String);
 
+/// Max stored length of a node's writer-supplied `source`.
+pub const MAX_SOURCE_LEN: usize = 64;
+
+/// Sanitise a client-supplied `source` label: printable ASCII only (anything else becomes
+/// `?`), trimmed, truncated to [`MAX_SOURCE_LEN`]. Empty after cleaning => `None`.
+pub fn clean_source(s: &str) -> Option<String> {
+    let c: String = s
+        .chars()
+        .map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { '?' })
+        .take(MAX_SOURCE_LEN)
+        .collect();
+    let c = c.trim();
+    (!c.is_empty()).then(|| c.to_string())
+}
+
 pub async fn insert_node(pool: &SqlitePool, node: &Node) -> Result<()> {
+    insert_node_with_source(pool, node, None).await
+}
+
+/// Insert a node, also persisting the (already cleaned) writer `source`.
+pub async fn insert_node_with_source(pool: &SqlitePool, node: &Node, source: Option<&str>) -> Result<()> {
     let stale = node.stale as i64;
     let created_at = node.created_at.to_rfc3339();
     let updated_at = node.updated_at.to_rfc3339();
     let kind = node.kind.as_str().to_string();
     sqlx::query(
-        "INSERT INTO nodes (id, kind, address, project, component, title, content, created_at, updated_at, stale)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        "INSERT INTO nodes (id, kind, address, project, component, title, content, created_at, updated_at, stale, source)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     )
     .bind(&node.id)
     .bind(&kind)
@@ -28,6 +48,7 @@ pub async fn insert_node(pool: &SqlitePool, node: &Node) -> Result<()> {
     .bind(&created_at)
     .bind(&updated_at)
     .bind(stale)
+    .bind(source)
     .execute(pool)
     .await?;
     Ok(())

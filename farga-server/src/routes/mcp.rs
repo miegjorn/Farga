@@ -8,7 +8,7 @@ use farga_core::types::{Artifact, Edge, EdgeKind, Node, NodeKind, Signal};
 use reqwest;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use crate::{db::{insert_edge, insert_node, mark_stale, upsert_component_todo, upsert_context_node, get_context_node, list_context_nodes}, state::AppState};
+use crate::{db::{clean_source, insert_edge, insert_node, insert_node_with_source, mark_stale, upsert_component_todo, upsert_context_node, get_context_node, list_context_nodes}, state::AppState};
 
 // ── JSON-RPC 2.0 envelope ─────────────────────────────────────────────────────
 
@@ -286,7 +286,7 @@ async fn call_tool(state: &AppState, name: &str, args: &Value) -> anyhow::Result
             let sig = Signal { project: project.clone(), content, source };
             let node = Node::new(NodeKind::Signal, Some(project), Some(sig.content.clone()));
             let node_id = node.id.clone();
-            insert_node(&state.pool, &node).await
+            insert_node_with_source(&state.pool, &node, clean_source(&sig.source).as_deref()).await
                 .map_err(|e| anyhow::anyhow!("insert failed: {}", e))?;
 
             // Apply TTL: set expires_at on the newly inserted node.
