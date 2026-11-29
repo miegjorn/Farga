@@ -420,3 +420,178 @@ async fn secrets_in_query_string_or_body_never_reach_auth_status() {
     let routes: Vec<&str> = st["would_reject_sources"].as_array().unwrap().iter().map(|e| e["route"].as_str().unwrap()).collect();
     assert!(routes.contains(&"POST /signals") && routes.contains(&"POST /mcp"), "{routes:?}");
 }
+
+// ── enforce-mode 401 accounting + attribution (#37) ───────────────────────────
+
+#[tokio::test]
+async fn enforce_counts_and_attributes_401s() {
+    let app = app(AuthConfig::enforce(TOKEN)).await;
+    // 3 unsigned writes from peer A, 1 from peer B, 1 with a wrong token from B
+    for _ in 0..3 {
+        let r = from_peer(req("POST", "/signals", SIGNAL, None), "10.0.0.7", Some("svc/1.0"), Some("charradissa-dm"));
+        assert_eq!(status(&app, r).await, StatusCode::UNAUTHORIZED);
+    }
+    let r = from_peer(req("POST", "/signals", SIGNAL, None), "10.0.0.8", None, None);
+    assert_eq!(status(&app, r).await, StatusCode::UNAUTHORIZED);
+    let r = from_peer(req("POST", "/signals", SIGNAL, Some("Bearer wrong-secret-xyz")), "10.0.0.8", None, None);
+    assert_eq!(status(&app, r).await, StatusCode::UNAUTHORIZED);
+    // an unsigned MCP write tool call is rejected and counted under POST /mcp
+    let r = from_peer(req("POST", "/mcp", &call("write_signal"), None), "10.0.0.9", Some("agent/2"), None);
+    assert_eq!(status(&app, r).await, StatusCode::UNAUTHORIZED);
+    // never counted: valid token, reads, MCP read tool, MCP tools/list
+    let r = from_peer(req("POST", "/signals", SIGNAL, Some(ADMIN)), "10.0.0.1", None, None);
+    assert_eq!(status(&app, r).await, StatusCode::CREATED);
+    assert_eq!(status(&app, from_peer(req("GET", "/health", "", None), "10.0.0.1", None, None)).await, StatusCode::OK);
+    assert_ne!(status(&app, from_peer(req("POST", "/mcp", &call("list_projects"), None), "10.0.0.1", None, None)).await, StatusCode::UNAUTHORIZED);
+
+    let st = get_json(&app, "/auth/status").await;
+    assert_eq!(st["mode"], "enforce");
+    assert_eq!(st["check"], "token");
+    assert_eq!(st["rejected_total"], 6);
+    assert_eq!(st["rejected_by_route"]["POST /signals"], 5);
+    assert_eq!(st["rejected_by_route"]["POST /mcp"], 1);
+    // off-mode fields stay empty in enforce mode
+    assert_eq!(st["would_reject_total"], 0);
+    assert_eq!(st["would_reject_sources"].as_array().unwrap().len(), 0);
+
+    let list = st["rejected_sources"].as_array().unwrap();
+    let a = list.iter().find(|e| e["peer_ip"] == "10.0.0.7").unwrap();
+    assert_eq!((a["count"].as_u64(), a["route"].as_str(), a["user_agent"].as_str(), a["source"].as_str()),
+               (Some(3), Some("POST /signals"), Some("svc/1.0"), Some("charradissa-dm")));
+    // peer B: the unsigned and the wrong-token request share (route, peer, ua, source) => one entry
+    let b = list.iter().find(|e| e["peer_ip"] == "10.0.0.8").unwrap();
+    assert_eq!(b["count"], 2);
+    assert_eq!(list.iter().find(|e| e["peer_ip"] == "10.0.0.9").unwrap()["route"], "POST /mcp");
+    assert!(list.iter().all(|e| e["peer_ip"] != "10.0.0.1"));
+    // no token material anywhere, including the wrong token that was presented
+    let all = st.to_string();
+    assert!(!all.contains(TOKEN) && !all.contains("wrong-secret-xyz"), "{all}");
+}
+
+#[tokio::test]
+async fn enforce_rejection_tables_are_bounded() {
+    let app = app(AuthConfig::enforce(TOKEN)).await;
+    for i in 0..100 {
+        let ua = format!("agent-{i}");
+        let r = from_peer(req("POST", "/signals", SIGNAL, None), &format!("10.9.0.{i}"), Some(&ua), None);
+        assert_eq!(status(&app, r).await, StatusCode::UNAUTHORIZED);
+    }
+    let st = get_json(&app, "/auth/status").await;
+    assert_eq!(st["rejected_total"], 100);
+    assert_eq!(st["rejected_sources"].as_array().unwrap().len(), 32);
+    assert_eq!(st["rejected_evicted_total"], 100 - 32);
+    assert!(st["rejected_by_route"].as_object().unwrap().len() <= 129);
+}
+
+#[tokio::test]
+async fn off_mode_leaves_rejected_fields_empty() {
+    let app = app(AuthConfig::Off).await;
+    let r = from_peer(req("POST", "/signals", SIGNAL, None), "10.0.0.7", None, None);
+    assert_eq!(status(&app, r).await, StatusCode::CREATED);
+    let st = get_json(&app, "/auth/status").await;
+    assert_eq!(st["would_reject_total"], 1);
+    assert_eq!(st["rejected_total"], 0);
+    assert_eq!(st["rejected_sources"].as_array().unwrap().len(), 0);
+}
+
+// ── review hardening: bucketing, per-peer cap, 413, sanitisation (#37) ────────
+
+#[tokio::test]
+async fn enforce_buckets_unmatched_paths_and_odd_methods() {
+    let app = app(AuthConfig::enforce(TOKEN)).await;
+    // 200 unsigned writes to distinct, crafted, unmatched paths
+    for i in 0..200 {
+        let r = from_peer(req("POST", &format!("/nope/%3Cscript%3E{i}"), "{}", None), "10.0.0.7", None, None);
+        assert_eq!(status(&app, r).await, StatusCode::UNAUTHORIZED);
+    }
+    // and with attacker-chosen method tokens, on an unmatched and on a matched path
+    for (i, m) in ["BREW", "X-ATTACKER-1", "PROPFIND", "WEIRD"].iter().enumerate() {
+        let r = from_peer(req(m, &format!("/also-nope/{i}"), "{}", None), "10.0.0.7", None, None);
+        assert_eq!(status(&app, r).await, StatusCode::UNAUTHORIZED);
+        let r = from_peer(req(m, "/signals", "{}", None), "10.0.0.7", None, None);
+        assert_eq!(status(&app, r).await, StatusCode::UNAUTHORIZED);
+    }
+    // a legitimate rejection afterwards is still attributed on its own key
+    let r = from_peer(req("PUT", "/kv/ns/k", "{}", None), "10.0.0.8", None, None);
+    assert_eq!(status(&app, r).await, StatusCode::UNAUTHORIZED);
+
+    let st = get_json(&app, "/auth/status").await;
+    let by = st["rejected_by_route"].as_object().unwrap();
+    let keys: Vec<&String> = by.keys().collect();
+    assert!(by.len() <= 5, "keys: {keys:?}");
+    assert_eq!(by["POST <unmatched>"], 200);
+    assert_eq!(by["OTHER <unmatched>"], 4);
+    assert_eq!(by["OTHER /signals"], 4);
+    assert_eq!(by["PUT /kv/*path"], 1, "legitimate route keeps its own attribution");
+    let all = st.to_string();
+    assert!(!all.contains("nope") && !all.contains("script") && !all.contains("BREW") && !all.contains("PROPFIND"), "{all}");
+    assert!(st["rejected_sources"].as_array().unwrap().iter().all(|e| {
+        let r = e["route"].as_str().unwrap();
+        r.starts_with("POST <unmatched>") || r.starts_with("OTHER ") || r.starts_with("PUT /kv")
+    }));
+}
+
+#[tokio::test]
+async fn off_mode_buckets_unmatched_paths_too() {
+    let app = app(AuthConfig::Off).await;
+    for i in 0..100 {
+        let r = from_peer(req("POST", &format!("/nope/{i}"), "{}", None), "10.0.0.7", None, None);
+        let _ = status(&app, r).await;
+    }
+    let r = from_peer(req("BREW", "/signals", "{}", None), "10.0.0.7", None, None);
+    let _ = status(&app, r).await;
+    let st = get_json(&app, "/auth/status").await;
+    let by = st["by_route"].as_object().unwrap();
+    assert!(by.len() <= 3, "{by:?}");
+    assert!(!st.to_string().contains("nope"));
+}
+
+#[tokio::test]
+async fn one_hostile_peer_cannot_evict_legitimate_callers() {
+    let app = app(AuthConfig::enforce(TOKEN)).await;
+    for ip in ["10.0.0.1", "10.0.0.2", "10.0.0.3"] {
+        let r = from_peer(req("POST", "/signals", SIGNAL, None), ip, Some("legit/1"), None);
+        assert_eq!(status(&app, r).await, StatusCode::UNAUTHORIZED);
+    }
+    for i in 0..120 {
+        let ua = format!("evil-{i}");
+        let r = from_peer(req("POST", "/signals", SIGNAL, None), "10.6.6.6", Some(&ua), None);
+        assert_eq!(status(&app, r).await, StatusCode::UNAUTHORIZED);
+    }
+    let st = get_json(&app, "/auth/status").await;
+    let list = st["rejected_sources"].as_array().unwrap();
+    assert_eq!(list.iter().filter(|e| e["peer_ip"] == "10.6.6.6").count(), 4);
+    for ip in ["10.0.0.1", "10.0.0.2", "10.0.0.3"] {
+        assert!(list.iter().any(|e| e["peer_ip"] == ip), "{ip} must survive");
+    }
+    assert_eq!(st["rejected_total"], 123);
+}
+
+#[tokio::test]
+async fn enforce_oversize_unsigned_mcp_body_is_413_counted_and_logged() {
+    let app = app(AuthConfig::enforce(TOKEN)).await;
+    let big = format!(r#"{{"method":"tools/list","pad":"{}"}}"#, "a".repeat(3 * 1024 * 1024));
+    let r = from_peer(req("POST", "/mcp", &big, None), "10.0.0.7", Some("agent/2"), None);
+    assert_eq!(status(&app, r).await, StatusCode::PAYLOAD_TOO_LARGE);
+    let st = get_json(&app, "/auth/status").await;
+    assert_eq!(st["rejected_oversize_total"], 1);
+    assert_eq!(st["rejected_total"], 1);
+    assert_eq!(st["rejected_by_route"]["POST /mcp"], 1);
+    assert_eq!(st["rejected_sources"][0]["peer_ip"], "10.0.0.7");
+    // a signed oversize body is not an unauthenticated rejection
+    let r = from_peer(req("POST", "/mcp", &big, Some(ADMIN)), "10.0.0.7", None, None);
+    assert_ne!(status(&app, r).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(get_json(&app, "/auth/status").await["rejected_oversize_total"], 1);
+}
+
+#[tokio::test]
+async fn enforce_sources_are_sanitised() {
+    let app = app(AuthConfig::enforce(TOKEN)).await;
+    let r = from_peer(req("POST", "/signals", SIGNAL, None), "10.0.0.7", Some("evil<b>/1 [x](http://e)"), Some("src\"x\\y"));
+    assert_eq!(status(&app, r).await, StatusCode::UNAUTHORIZED);
+    let st = get_json(&app, "/auth/status").await;
+    let e = &st["rejected_sources"][0];
+    let (ua, src) = (e["user_agent"].as_str().unwrap(), e["source"].as_str().unwrap());
+    assert!(!ua.contains(['<', '>', '[', ']']) && !src.contains(['"', '\\']), "{ua:?} {src:?}");
+    assert_eq!(src, "src?x?y");
+}

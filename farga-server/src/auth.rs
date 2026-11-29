@@ -215,11 +215,16 @@ fn unauthorized() -> Response {
 }
 
 /// Max distinct `METHOD route` keys tracked; further ones share the `other` bucket.
-pub const MAX_TRACKED_ROUTES: usize = 64;
+/// The key space is finite (matched route templates x {POST,PUT,PATCH,DELETE,OTHER} + the
+/// `<unmatched>` bucket), so this comfortably holds every legitimate key.
+pub const MAX_TRACKED_ROUTES: usize = 128;
 const MAX_KEY_LEN: usize = 96;
 /// Max distinct (route, peer, user-agent, source) callers tracked. When full, the entry with
 /// the oldest `last_seen` is evicted (counted in `evicted_total`) so recent callers always show.
 pub const MAX_TRACKED_CALLERS: usize = 32;
+/// Entries one peer IP may hold in the caller table: a single noisy or hostile peer evicts
+/// only its own oldest entries and cannot push every other caller out.
+pub const MAX_CALLERS_PER_PEER: usize = 4;
 const MAX_UA_LEN: usize = 64;
 const MAX_SOURCE_LEN: usize = 48;
 /// Optional header a well-behaved client can set to name itself.
@@ -227,18 +232,29 @@ const SOURCE_HEADER: &str = "x-farga-source";
 /// Minimum gap between would-reject log lines for the same key.
 const LOG_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Would-reject accounting for `off` mode. Memory is bounded: at most
-/// `MAX_TRACKED_ROUTES + 1` keys of at most `MAX_KEY_LEN` chars.
+/// One bounded set of counters: a total, per-route counts (also the rate-limited log key
+/// table) and the per-caller table. Memory is bounded: at most `MAX_TRACKED_ROUTES + 1`
+/// route keys (each at most `MAX_KEY_LEN` chars) and `MAX_TRACKED_CALLERS` caller entries.
 #[derive(Default)]
-pub struct AuthStats {
-    would_reject_total: AtomicU64,
-    mcp_uninspected_total: AtomicU64,
+struct Counters {
+    total: AtomicU64,
     routes: Mutex<HashMap<String, (u64, Option<Instant>)>>,
     callers: Mutex<HashMap<CallerKey, (u64, SystemTime)>>,
     evicted_total: AtomicU64,
 }
 
-/// Who sent a would-reject request. Never contains any token or request body.
+/// Auth accounting. `would_reject` counts what `enforce` would refuse while in `off`
+/// (rollout pre-flight); `rejected` counts the 401s actually served in `enforce`.
+#[derive(Default)]
+pub struct AuthStats {
+    would_reject: Counters,
+    rejected: Counters,
+    mcp_uninspected_total: AtomicU64,
+    rejected_oversize_total: AtomicU64,
+}
+
+/// Who sent a request that was counted (would-reject in `off`, 401 in `enforce`). Never
+/// contains any token or request body.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Caller {
     /// Peer IP (no port: ports are ephemeral). `unknown` without connect info.
@@ -292,16 +308,19 @@ impl Caller {
     }
 }
 
-impl AuthStats {
-    /// Record one would-reject request. Returns the key to log (method + route only) if this
-    /// key has not been logged within [`LOG_INTERVAL`].
-    pub fn record_at(&self, method: &str, route: &str, now: Instant) -> Option<String> {
-        let key: String = format!("{method} {route}").chars().take(MAX_KEY_LEN).collect();
-        self.record_key_at(key, now)
-    }
+/// Snapshot of one [`Counters`] set, ready to serialise.
+struct CounterView {
+    total: u64,
+    by_route: serde_json::Map<String, serde_json::Value>,
+    sources: Vec<serde_json::Value>,
+    evicted_total: u64,
+}
 
+impl Counters {
+    /// Count one request under `key` (`METHOD route`). Returns the key to log if it has not
+    /// been logged within [`LOG_INTERVAL`] (so a retry loop cannot flood the log).
     fn record_key_at(&self, mut key: String, now: Instant) -> Option<String> {
-        self.would_reject_total.fetch_add(1, Ordering::Relaxed);
+        self.total.fetch_add(1, Ordering::Relaxed);
         let mut m = self.routes.lock().unwrap_or_else(|e| e.into_inner());
         if !m.contains_key(&key) && m.len() >= MAX_TRACKED_ROUTES {
             key = "other".to_string();
@@ -317,18 +336,26 @@ impl AuthStats {
         }
     }
 
-    /// Count one would-reject request from `caller`. Bounded: when the table is full an
-    /// existing key still increments; a new key evicts the entry with the oldest `last_seen`.
-    pub fn record_caller(&self, route_key: &str, caller: &Caller) {
-        self.record_caller_at(route_key, caller, SystemTime::now());
-    }
-
-    pub fn record_caller_at(&self, route_key: &str, caller: &Caller, now: SystemTime) {
+    /// Bounded: when the table is full an existing key still increments; a new key evicts the
+    /// entry with the oldest `last_seen` (counted in `evicted_total`).
+    fn record_caller_at(&self, route_key: &str, caller: &Caller, now: SystemTime) {
         let key = CallerKey { route: route_key.to_string(), caller: caller.clone() };
         let mut m = self.callers.lock().unwrap_or_else(|e| e.into_inner());
-        if !m.contains_key(&key) && m.len() >= MAX_TRACKED_CALLERS {
-            let oldest = m.iter().min_by_key(|(_, v)| v.1).map(|(k, _)| k.clone());
-            if let Some(k) = oldest {
+        if !m.contains_key(&key) {
+            // 1) a peer at its own cap evicts its OWN oldest entry first
+            let own = m.keys().filter(|k| k.caller.peer == caller.peer).count();
+            let victim = if own >= MAX_CALLERS_PER_PEER {
+                m.iter()
+                    .filter(|(k, _)| k.caller.peer == caller.peer)
+                    .min_by_key(|(_, v)| v.1)
+                    .map(|(k, _)| k.clone())
+            } else if m.len() >= MAX_TRACKED_CALLERS {
+                // 2) table full: evict the globally oldest
+                m.iter().min_by_key(|(_, v)| v.1).map(|(k, _)| k.clone())
+            } else {
+                None
+            };
+            if let Some(k) = victim {
                 m.remove(&k);
                 self.evicted_total.fetch_add(1, Ordering::Relaxed);
             }
@@ -338,27 +365,17 @@ impl AuthStats {
         e.1 = now;
     }
 
-    fn record(&self, method: &str, route: &str, caller: &Caller) {
-        let route_key: String = format!("{method} {route}").chars().take(MAX_KEY_LEN).collect();
-        self.record_caller(&route_key, caller);
-        if let Some(key) = self.record_key_at(route_key, Instant::now()) {
-            tracing::warn!(
-                "auth off: request would be rejected in enforce mode: {} from {} (ua={:?} source={:?})",
-                key, caller.peer, caller.user_agent, caller.source
-            );
-        }
-    }
-
-    pub fn snapshot(&self, cfg: &AuthConfig) -> serde_json::Value {
-        let m = self.routes.lock().unwrap_or_else(|e| e.into_inner());
-        let by_route: serde_json::Map<String, serde_json::Value> =
-            m.iter().map(|(k, v)| (k.clone(), serde_json::json!(v.0))).collect();
+    fn view(&self) -> CounterView {
+        let by_route: serde_json::Map<String, serde_json::Value> = {
+            let m = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+            m.iter().map(|(k, v)| (k.clone(), serde_json::json!(v.0))).collect()
+        };
         let mut callers: Vec<(String, Caller, u64, SystemTime)> = {
             let c = self.callers.lock().unwrap_or_else(|e| e.into_inner());
             c.iter().map(|(k, v)| (k.route.clone(), k.caller.clone(), v.0, v.1)).collect()
         };
         callers.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
-        let would_reject_sources: Vec<serde_json::Value> = callers
+        let sources = callers
             .into_iter()
             .map(|(route, c, count, last_seen)| {
                 serde_json::json!({
@@ -368,18 +385,105 @@ impl AuthStats {
                 })
             })
             .collect();
+        CounterView {
+            total: self.total.load(Ordering::Relaxed),
+            by_route,
+            sources,
+            evicted_total: self.evicted_total.load(Ordering::Relaxed),
+        }
+    }
+}
+
+fn route_key(method: &str, route: &str) -> String {
+    format!("{method} {route}").chars().take(MAX_KEY_LEN).collect()
+}
+
+/// The exact log lines (tested), so wording changes are caught.
+fn would_reject_log_line(key: &str, c: &Caller) -> String {
+    format!(
+        "auth off: request would be rejected in enforce mode: {key} from {} (ua={:?} source={:?})",
+        c.peer, c.user_agent, c.source
+    )
+}
+
+fn reject_log_line(key: &str, c: &Caller) -> String {
+    format!(
+        "auth enforce: rejected unauthenticated write: {key} from {} (ua={:?} source={:?})",
+        c.peer, c.user_agent, c.source
+    )
+}
+
+impl AuthStats {
+    /// Count a request `enforce` would refuse (`off` mode). Returns the key to log, if this
+    /// key has not been logged within [`LOG_INTERVAL`]. Clocks are injected for tests.
+    fn record_core(&self, method: &str, route: &str, caller: &Caller, wall: SystemTime, now: Instant) -> Option<String> {
+        let key = route_key(method, route);
+        self.would_reject.record_caller_at(&key, caller, wall);
+        self.would_reject.record_key_at(key, now)
+    }
+
+    /// Count a 401 actually served (`enforce` mode); same shape as [`Self::record_core`].
+    fn reject_core(&self, method: &str, route: &str, caller: &Caller, wall: SystemTime, now: Instant) -> Option<String> {
+        let key = route_key(method, route);
+        self.rejected.record_caller_at(&key, caller, wall);
+        self.rejected.record_key_at(key, now)
+    }
+
+    /// `off` mode: a request `enforce` would refuse.
+    fn record(&self, method: &str, route: &str, caller: &Caller) {
+        if let Some(key) = self.record_core(method, route, caller, SystemTime::now(), Instant::now()) {
+            tracing::warn!("{}", would_reject_log_line(&key, caller));
+        }
+    }
+
+    /// `enforce` mode: a write answered 401. Rate-limited warn (method + route template,
+    /// peer, sanitised ua/source: never a token).
+    fn reject(&self, method: &str, route: &str, caller: &Caller) {
+        if let Some(key) = self.reject_core(method, route, caller, SystemTime::now(), Instant::now()) {
+            tracing::warn!("{}", reject_log_line(&key, caller));
+        }
+    }
+
+    /// `enforce` mode: an unsigned `/mcp` body too large to inspect (answered 413). Counted
+    /// and logged like any rejection, and also tallied separately.
+    fn reject_oversize(&self, method: &str, route: &str, caller: &Caller) {
+        self.rejected_oversize_total.fetch_add(1, Ordering::Relaxed);
+        self.reject(method, route, caller);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_at(&self, method: &str, route: &str, now: Instant) -> Option<String> {
+        self.would_reject.record_key_at(route_key(method, route), now)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_caller_at(&self, route_key: &str, caller: &Caller, now: SystemTime) {
+        self.would_reject.record_caller_at(route_key, caller, now);
+    }
+
+    pub fn snapshot(&self, cfg: &AuthConfig) -> serde_json::Value {
+        let w = self.would_reject.view();
+        let r = self.rejected.view();
         serde_json::json!({
             "mode": cfg.mode_name(),
-            // "token": validity checked against the configured token; "presence": only that a
-            // bearer header exists (off mode with no token configured).
-            "check": match cfg { AuthConfig::Observe(_) => "token", _ => "presence" },
-            "would_reject_total": self.would_reject_total.load(Ordering::Relaxed),
+            // "token": validity is checked against the configured token (enforce, or off with a
+            // token configured); "presence": only that a bearer header exists (off, no token).
+            "check": match cfg { AuthConfig::Off => "presence", _ => "token" },
+            // off mode: what enforce would refuse (stays 0/empty in enforce)
+            "would_reject_total": w.total,
             "mcp_uninspected_total": self.mcp_uninspected_total.load(Ordering::Relaxed),
-            "by_route": by_route,
+            "by_route": w.by_route,
             "max_tracked_routes": MAX_TRACKED_ROUTES,
-            "would_reject_sources": would_reject_sources,
+            "would_reject_sources": w.sources,
             "max_tracked_callers": MAX_TRACKED_CALLERS,
-            "evicted_total": self.evicted_total.load(Ordering::Relaxed),
+            "evicted_total": w.evicted_total,
+            // enforce mode: 401s actually served (stays 0/empty in off)
+            "rejected_total": r.total,
+            "rejected_by_route": r.by_route,
+            "rejected_sources": r.sources,
+            "rejected_evicted_total": r.evicted_total,
+            // unsigned /mcp bodies over the inspection limit (answered 413; also in rejected_*)
+            "rejected_oversize_total": self.rejected_oversize_total.load(Ordering::Relaxed),
         })
     }
 }
@@ -403,11 +507,31 @@ fn has_bearer(header_value: Option<&str>) -> bool {
     scheme.eq_ignore_ascii_case("bearer") && !token.trim().is_empty()
 }
 
+/// Bucket for requests that matched no route (the layer also wraps the 404 fallback, where
+/// `MatchedPath` is absent). Never the raw, attacker-chosen path.
+const UNMATCHED: &str = "<unmatched>";
+
+/// The matched route template (a constant of our router, e.g. `/kv/*path`), or `<unmatched>`.
 fn route_of(req: &Request) -> String {
     req.extensions()
         .get::<MatchedPath>()
         .map(|m| m.as_str().to_owned())
-        .unwrap_or_else(|| req.uri().path().to_owned())
+        .unwrap_or_else(|| UNMATCHED.to_string())
+}
+
+/// Standard methods keep their name; anything else (the method token is attacker-chosen and
+/// reaches the middleware before method routing) is bucketed as `OTHER`.
+fn method_label(m: &Method) -> &'static str {
+    match *m {
+        Method::GET => "GET",
+        Method::HEAD => "HEAD",
+        Method::POST => "POST",
+        Method::PUT => "PUT",
+        Method::PATCH => "PATCH",
+        Method::DELETE => "DELETE",
+        Method::OPTIONS => "OPTIONS",
+        _ => "OTHER",
+    }
 }
 
 /// `off` mode: never blocks. Counts (and rate-limit logs) requests `enforce` would reject.
@@ -432,7 +556,7 @@ async fn observe(
     if ok {
         return next.run(req).await;
     }
-    let method = req.method().to_string();
+    let method = method_label(req.method()).to_string();
     let route = route_of(&req);
     let caller = Caller::from_request(&req);
     if req.uri().path() != "/mcp" {
@@ -488,12 +612,16 @@ pub async fn require_write_auth(
         if ok {
             return next.run(req).await;
         }
+        // Capture who/where before the request is consumed (only used if we reject).
+        let (method, route, caller) = (method_label(req.method()).to_string(), route_of(&req), Caller::from_request(&req));
         let (parts, body) = req.into_parts();
         let Ok(bytes) = to_bytes(body, MCP_BODY_LIMIT).await else {
+            // Unsigned and too large to inspect: refused (413), counted and logged.
+            layer.stats.reject_oversize(&method, &route, &caller);
             return StatusCode::PAYLOAD_TOO_LARGE.into_response();
         };
         if mcp_needs_auth(&bytes) {
-            tracing::warn!("rejected unauthenticated write: {} {}", parts.method, parts.uri.path());
+            layer.stats.reject(&method, &route, &caller);
             return unauthorized();
         }
         return next.run(Request::from_parts(parts, Body::from(bytes))).await;
@@ -502,7 +630,8 @@ pub async fn require_write_auth(
     if ok {
         next.run(req).await
     } else {
-        tracing::warn!("rejected unauthenticated write: {} {}", req.method(), req.uri().path());
+        let caller = Caller::from_request(&req);
+        layer.stats.reject(method_label(req.method()), &route_of(&req), &caller);
         unauthorized()
     }
 }
@@ -631,7 +760,7 @@ mod tests {
         assert_eq!(snap["would_reject_total"], 1003);
         // very long keys are truncated
         st.record_at("POST", &"y".repeat(10_000), t0);
-        assert!(st.routes.lock().unwrap().keys().all(|k| k.chars().count() <= MAX_KEY_LEN));
+        assert!(st.would_reject.routes.lock().unwrap().keys().all(|k| k.chars().count() <= MAX_KEY_LEN));
     }
 
     #[test]
@@ -658,13 +787,13 @@ mod tests {
         for i in 0..MAX_TRACKED_CALLERS {
             st.record_caller_at("POST /signals", &c(i), at(i as u64));
         }
-        assert_eq!(st.evicted_total.load(Ordering::Relaxed), 0);
+        assert_eq!(st.would_reject.evicted_total.load(Ordering::Relaxed), 0);
         // an existing key still increments when full (no eviction) and refreshes last_seen
         st.record_caller_at("POST /signals", &c(0), at(100));
-        assert_eq!(st.evicted_total.load(Ordering::Relaxed), 0);
+        assert_eq!(st.would_reject.evicted_total.load(Ordering::Relaxed), 0);
         // a new key evicts the entry with the OLDEST last_seen: entry 1 (entry 0 was refreshed)
         st.record_caller_at("POST /signals", &c(99), at(101));
-        assert_eq!(st.evicted_total.load(Ordering::Relaxed), 1);
+        assert_eq!(st.would_reject.evicted_total.load(Ordering::Relaxed), 1);
         let snap = st.snapshot(&AuthConfig::Off);
         let list = snap["would_reject_sources"].as_array().unwrap();
         assert_eq!(list.len(), MAX_TRACKED_CALLERS);
@@ -682,6 +811,118 @@ mod tests {
         let snap = st.snapshot(&AuthConfig::Off);
         assert_eq!(snap["would_reject_sources"].as_array().unwrap().len(), MAX_TRACKED_CALLERS);
         assert_eq!(snap["evicted_total"], 1 + 1000);
+    }
+
+    fn caller(i: usize) -> Caller {
+        Caller { peer: format!("10.0.{}.{}", i / 250, i % 250), user_agent: "ua".into(), source: String::new() }
+    }
+
+    #[test]
+    fn rejected_counters_are_separate_bounded_and_rate_limited() {
+        let st = AuthStats::default();
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let i0 = Instant::now();
+        let c = caller(1);
+        // production core with injected clocks: first reject of a key logs, the next within
+        // the interval does not, a different key logs independently, and a later one logs again
+        assert!(st.reject_core("POST", "/signals", &c, t0, i0).is_some());
+        assert!(st.reject_core("POST", "/signals", &c, t0, i0 + Duration::from_secs(5)).is_none());
+        assert!(st.reject_core("PUT", "/kv/*path", &c, t0, i0 + Duration::from_secs(5)).is_some());
+        assert!(st.reject_core("POST", "/signals", &c, t0, i0 + Duration::from_secs(61)).is_some());
+        let snap = st.snapshot(&AuthConfig::enforce("t"));
+        assert_eq!(snap["rejected_total"], 4);
+        assert_eq!(snap["would_reject_total"], 0);
+        assert_eq!(snap["would_reject_sources"].as_array().unwrap().len(), 0);
+        assert_eq!(snap["check"], "token");
+        // caller table: bounded with eviction, independent of the would-reject table
+        for i in 0..(MAX_TRACKED_CALLERS + 10) {
+            st.reject_core("POST", "/x", &caller(100 + i), t0 + Duration::from_secs(i as u64), i0);
+        }
+        let snap = st.snapshot(&AuthConfig::enforce("t"));
+        assert_eq!(snap["rejected_sources"].as_array().unwrap().len(), MAX_TRACKED_CALLERS);
+        assert!(snap["rejected_evicted_total"].as_u64().unwrap() >= 10);
+        assert_eq!(snap["evicted_total"], 0);
+        // route table is bounded too
+        for i in 0..500 {
+            st.reject_core("POST", &format!("/r/{i}"), &c, t0, i0);
+        }
+        let snap = st.snapshot(&AuthConfig::Off);
+        assert!(snap["rejected_by_route"].as_object().unwrap().len() <= MAX_TRACKED_ROUTES + 1);
+        assert_eq!(snap["check"], "presence");
+    }
+
+    #[test]
+    fn one_peer_cannot_evict_everyone_elses_entries() {
+        let st = AuthStats::default();
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        // 5 legitimate peers, 1 entry each, all OLDER than the attacker's entries
+        for i in 0..5 {
+            st.reject_core("POST", "/signals", &caller(i), t0 + Duration::from_secs(i as u64), Instant::now());
+        }
+        // one hostile peer cycles through 200 distinct user-agents on newer timestamps
+        for i in 0..200 {
+            let evil = Caller { peer: "10.6.6.6".into(), user_agent: format!("ua-{i}"), source: String::new() };
+            st.reject_core("POST", "/signals", &evil, t0 + Duration::from_secs(100 + i as u64), Instant::now());
+        }
+        let snap = st.snapshot(&AuthConfig::enforce("t"));
+        let list = snap["rejected_sources"].as_array().unwrap();
+        let hostile = list.iter().filter(|e| e["peer_ip"] == "10.6.6.6").count();
+        assert_eq!(hostile, MAX_CALLERS_PER_PEER, "hostile peer is capped to its own entries");
+        for i in 0..5 {
+            let ip = caller(i).peer;
+            assert!(list.iter().any(|e| e["peer_ip"] == ip.as_str()), "legit peer {ip} must survive");
+        }
+        assert_eq!(snap["rejected_evicted_total"], 200 - MAX_CALLERS_PER_PEER as u64);
+    }
+
+    #[test]
+    fn method_labels_are_a_closed_set_and_log_lines_are_stable() {
+        assert_eq!(method_label(&Method::POST), "POST");
+        assert_eq!(method_label(&Method::DELETE), "DELETE");
+        assert_eq!(method_label(&Method::from_bytes(b"BREW").unwrap()), "OTHER");
+        assert_eq!(method_label(&Method::from_bytes(b"X-ATTACKER-1234").unwrap()), "OTHER");
+        let c = Caller { peer: "10.0.0.7".into(), user_agent: "svc/1".into(), source: "dm".into() };
+        let l = reject_log_line("POST /signals", &c);
+        assert!(l.contains("rejected unauthenticated write: POST /signals from 10.0.0.7"), "{l}");
+        assert!(would_reject_log_line("POST /signals", &c).contains("would be rejected in enforce mode"));
+    }
+
+    /// The real `reject()` must warn once per key per interval and say what the checklist greps for.
+    #[test]
+    fn reject_emits_one_rate_limited_warning_with_the_peer() {
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buf {
+            type Writer = Buf;
+            fn make_writer(&'a self) -> Buf {
+                self.clone()
+            }
+        }
+        let buf = Buf::default();
+        let sub = tracing_subscriber::fmt().with_writer(buf.clone()).with_ansi(false).finish();
+        let st = AuthStats::default();
+        let c = Caller { peer: "10.0.0.7".into(), user_agent: "svc/1".into(), source: "dm".into() };
+        tracing::subscriber::with_default(sub, || {
+            for _ in 0..50 {
+                st.reject("POST", "/signals", &c); // a retry loop
+            }
+            st.reject("PUT", "/kv/*path", &c);
+        });
+        let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = out.lines().filter(|l| l.contains("rejected unauthenticated write")).collect();
+        assert_eq!(lines.len(), 2, "one line per key, not per request:\n{out}");
+        assert!(lines[0].contains("POST /signals") && lines[0].contains("10.0.0.7") && lines[0].contains("WARN"));
+        assert!(lines[1].contains("PUT /kv/*path"));
+        assert_eq!(st.rejected.total.load(Ordering::Relaxed), 51);
     }
 
     #[test]
