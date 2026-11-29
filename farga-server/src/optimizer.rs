@@ -191,6 +191,17 @@ pub struct SweepConfig {
     pub daily_token_budget: u64,
 }
 
+/// The sweep's own key (`OPTIMIZER_API_KEY`) wins; otherwise the shared `ANTHROPIC_API_KEY`.
+/// Empty or whitespace-only values count as unset.
+fn pick_api_key(own: Option<&str>, shared: Option<&str>) -> Option<String> {
+    [own, shared]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|k| !k.is_empty())
+        .map(str::to_owned)
+}
+
 fn env_parse<T: std::str::FromStr>(name: &str) -> Option<T> {
     std::env::var(name).ok().and_then(|v| v.trim().parse::<T>().ok())
 }
@@ -202,7 +213,10 @@ impl SweepConfig {
                 .ok()
                 .filter(|u| !u.trim().is_empty())
                 .unwrap_or_else(|| DEFAULT_API_URL.to_string()),
-            api_key: std::env::var("ANTHROPIC_API_KEY").ok().filter(|k| !k.is_empty()),
+            api_key: pick_api_key(
+                std::env::var("OPTIMIZER_API_KEY").ok().as_deref(),
+                std::env::var("ANTHROPIC_API_KEY").ok().as_deref(),
+            ),
             model: std::env::var("OPTIMIZER_MODEL")
                 .ok()
                 .filter(|m| !m.trim().is_empty())
@@ -388,7 +402,7 @@ async fn request_findings(cfg: &SweepConfig, summaries: &str) -> Result<(Vec<Swe
     let api_key = cfg
         .api_key
         .clone()
-        .ok_or_else(|| anyhow::anyhow!("ANTHROPIC_API_KEY not set"))?;
+        .ok_or_else(|| anyhow::anyhow!("no API key: set OPTIMIZER_API_KEY or ANTHROPIC_API_KEY"))?;
 
     let prompt = format!(
         "You review a knowledge graph. Given recent signals and artifacts, report improvement \
@@ -649,6 +663,17 @@ mod tests {
         run_scheduled_sweep_with(&pool, &cfg(&url, 60_000, 100_000)).await.unwrap();
         let used = tokens_used(&pool).await;
         assert!((MAX_OUTPUT_TOKENS..MAX_OUTPUT_TOKENS + 200).contains(&used), "used {used}");
+    }
+
+    #[test]
+    fn sweep_key_prefers_optimizer_key_and_falls_back_to_the_shared_one() {
+        assert_eq!(pick_api_key(Some("own"), Some("shared")).as_deref(), Some("own"));
+        assert_eq!(pick_api_key(None, Some("shared")).as_deref(), Some("shared"));
+        assert_eq!(pick_api_key(Some(""), Some("shared")).as_deref(), Some("shared"));
+        assert_eq!(pick_api_key(Some("  \n"), Some("shared")).as_deref(), Some("shared"));
+        assert_eq!(pick_api_key(Some(" own\n"), None).as_deref(), Some("own"));
+        assert_eq!(pick_api_key(None, None), None);
+        assert_eq!(pick_api_key(Some(""), Some(" ")), None);
     }
 
     #[tokio::test]

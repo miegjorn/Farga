@@ -626,8 +626,9 @@ Implemented as `run_scheduled_sweep(pool)`: gathers recent live signals/artifact
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `OPTIMIZER_SWEEP_ENABLED` | *(off)* | `true`/`1` starts the sweep loop (spends LLM tokens; needs `ANTHROPIC_API_KEY`) |
-| `OPTIMIZER_SWEEP_INTERVAL_HOURS` | `24` | Interval between sweeps |
+| `OPTIMIZER_SWEEP_ENABLED` | *(off)* | `true`/`1` starts the sweep loop (spends LLM tokens; needs `OPTIMIZER_API_KEY` or `ANTHROPIC_API_KEY`) |
+| `OPTIMIZER_API_KEY` | *(falls back to `ANTHROPIC_API_KEY`)* | Anthropic key used **only by the sweep**, so it can have its own spend limit; the librarian keeps reading `ANTHROPIC_API_KEY`. Empty or whitespace counts as unset |
+| `OPTIMIZER_SWEEP_INTERVAL_HOURS` | `24` | Interval between sweeps. The first sweep runs one full interval **after the process starts**, so every restart (e.g. a deploy) resets the clock; with a long interval and frequent deploys a sweep may rarely run |
 | `OPTIMIZER_MODEL` | `claude-sonnet-4-6` | Model used for the sweep |
 | `OPTIMIZER_MAX_PROMPT_CHARS` | `60000` | Cap on the summaries part of the sweep prompt (most recently active projects first) |
 | `OPTIMIZER_DAILY_TOKEN_BUDGET` | `200000` | Tokens per UTC day the sweep may spend; `0` disables the budget |
@@ -647,7 +648,7 @@ The sweep can turn each finding into a **proposal PR** on the docs repo (`miegjo
 | Variable | Default | Purpose |
 |---|---|---|
 | `OPTIMIZER_PR_MODE` | `off` | `off`, `dry-run` or `open` |
-| `OPTIMIZER_REPO` | *(required unless off)* | `owner/name` of the docs repo |
+| `OPTIMIZER_REPO` | *(required for `open` only)* | `owner/name` of the docs repo; optional in `dry-run` (nothing is contacted), validated if set |
 | `OPTIMIZER_BASE_BRANCH` | `main` | Branch the PRs target |
 | `OPTIMIZER_MAX_PRS_PER_SWEEP` | `3` | New PRs per sweep |
 | `OPTIMIZER_MAX_OPEN_PRS` | `3` | Open `optimizer/*` PRs allowed at once |
