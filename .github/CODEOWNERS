@@ -1,3 +1,5 @@
 # This file requires @bedardpl's review to change — see
 # Occitan/docs/superpowers/specs/2026-07-01-guilhem-merge-approval-design.md
 .github/CODEOWNERS @bedardpl
+# Optimizer proposal PRs (docs/optimizer/proposals/) are opened by a bot: a human owner must review them (#20).
+docs/optimizer/** @bedardpl
