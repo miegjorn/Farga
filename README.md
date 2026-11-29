@@ -599,7 +599,13 @@ Implemented as `run_write_triggered(pool, node_id)`, called fire-and-forget from
 
 ### Job 2 — Scheduled full sweep
 
-LLM-assisted. Runs on a configurable interval (default 24 h). Daily token budget is hard-capped before firing.
+LLM-assisted. Runs on a configurable interval (default 24 h). Cost is bounded in three ways:
+
+- **Prompt cap:** projects are summarised most-recently-active first (20 items per project, 400 chars each) and added to the prompt until `OPTIMIZER_MAX_PROMPT_CHARS` (default 60000) is reached; the rest are skipped (and logged) so the prompt no longer grows with the number of projects. A single oversize project is truncated, not dropped.
+- **Daily token budget:** `OPTIMIZER_DAILY_TOKEN_BUDGET` (default 200000 tokens per UTC day, `0` = unlimited). Before calling the model the sweep estimates its cost (prompt chars / 4 + the 1024-token output cap) and **skips the sweep** if that would exceed the day's remaining budget. After the call the real `usage` (input + output tokens; the estimate if the API reports none) is added to a counter persisted in the KV table under `optimizer/budget/<YYYY-MM-DD>` (48 h TTL), so a restart cannot reset it.
+- **Output cap:** `max_tokens` 1024 per call.
+
+The counter is an ordinary KV entry: anyone allowed to write `/kv/*` could alter it, which is acceptable because the worst case is a skipped or extra sweep.
 
 ```
 all_projects = farga.list_projects()
@@ -623,6 +629,9 @@ Implemented as `run_scheduled_sweep(pool)`: **skeleton** — gathers recent live
 | `OPTIMIZER_SWEEP_ENABLED` | *(off)* | `true`/`1` starts the sweep loop (spends LLM tokens; needs `ANTHROPIC_API_KEY`) |
 | `OPTIMIZER_SWEEP_INTERVAL_HOURS` | `24` | Interval between sweeps |
 | `OPTIMIZER_MODEL` | `claude-sonnet-4-6` | Model used for the sweep |
+| `OPTIMIZER_MAX_PROMPT_CHARS` | `60000` | Cap on the summaries part of the sweep prompt (most recently active projects first) |
+| `OPTIMIZER_DAILY_TOKEN_BUDGET` | `200000` | Tokens per UTC day the sweep may spend; `0` disables the budget |
+| `OPTIMIZER_API_URL` | `https://api.anthropic.com/v1/messages` | Messages API endpoint (override for tests or a proxy) |
 
 The optimizer authenticates to the code host (GitHub or GitLab) via Gardian (`github_access` / `gitlab_access` capability). On merge, a webhook triggers hot-reload of `docs/` and applies any pending migrations.
 
