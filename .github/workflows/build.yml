@@ -4,6 +4,11 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+    # Optimizer proposal PRs only add docs/optimizer/** files: merging one must not rebuild or
+    # redeploy the image. Deliberately NOT on pull_request, so a required `build` check still
+    # reports on proposal PRs and they stay mergeable.
+    paths-ignore:
+      - 'docs/optimizer/**'
   pull_request:
     branches: [main]
 

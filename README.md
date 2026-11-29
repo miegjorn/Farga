@@ -624,6 +624,29 @@ whisper OrgAgent with all PR links via Charradissa
 
 Implemented as `run_scheduled_sweep(pool)`: **skeleton** — gathers recent live signals/artifacts per project, asks the LLM (Anthropic) for findings, and logs them. No PRs are opened yet. Opt-in via environment (see below).
 
+### Proposal pull requests (`optimizer_pr.rs`)
+
+The sweep can turn each finding into a **proposal PR** on the docs repo (`miegjorn/Farga`, `docs/`): one new file `docs/optimizer/proposals/<category>-<hash>.md` per finding, for a human to read. Nothing existing is edited, nothing is merged automatically, and merging changes no running behaviour. (Merged proposals are not yet synced into a running pod's `/data/docs`: the PVC is seeded once.)
+
+- **Off by default.** `OPTIMIZER_PR_MODE=off|dry-run|open`: `dry-run` only logs what it would open (no Gardian or GitHub calls); `open` opens PRs. A bad configuration disables PRs for that sweep (logged) and never affects the sweep itself.
+- **Credentials via Gardian, just in time.** In `open` mode each sweep that has proposals reads the agent token from `FARGA_GARDIAN_TOKEN_FILE`, calls `POST $GARDIAN_URL/credentials/resolve` for the capability `farga_docs_pr` (`OPTIMIZER_GARDIAN_CAPABILITY`) and uses `credentials.github_token` (a short-lived GitHub App installation token, minted per resolve). The token stays in memory for that sweep, is never cached, logged, stored or placed in an error, and is dropped afterwards. A `degraded` response means no PRs this sweep.
+- **Idempotent.** The branch is `optimizer/<category>-<hash>`, a hash of (category, node ids). If that branch exists, or the proposal file already exists on the base branch (merged), the finding is skipped. If adding the file or opening the PR fails, the new branch is deleted again so a later sweep can retry.
+- **Bounded.** At most `OPTIMIZER_MAX_PRS_PER_SWEEP` (default 3) PRs per sweep, and at most 20 findings examined.
+- **Untrusted input.** Findings come from an LLM reading agent-written signals. The repo, base branch, file path and branch name come only from config and our own hash; a finding can only supply its category (must be one of the four known ones), node ids (must be well-formed and exist in the graph) and a summary, which is stripped of markup, links, backticks and control characters and capped at 500 chars.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `OPTIMIZER_PR_MODE` | `off` | `off`, `dry-run` or `open` |
+| `OPTIMIZER_REPO` | *(required unless off)* | `owner/name` of the docs repo |
+| `OPTIMIZER_BASE_BRANCH` | `main` | Branch the PRs target |
+| `OPTIMIZER_MAX_PRS_PER_SWEEP` | `3` | PR cap per sweep |
+| `GARDIAN_URL` | *(required for open)* | Gardian base URL |
+| `FARGA_GARDIAN_TOKEN_FILE` | *(required for open)* | File holding the agent token for `occitan/farga-optimizer` |
+| `OPTIMIZER_GARDIAN_CAPABILITY` | `farga_docs_pr` | Capability to resolve |
+| `OPTIMIZER_GITHUB_API_URL` | `https://api.github.com` | GitHub API base (tests/GHES) |
+
+Build workflow: pushes to `main` that only touch `docs/optimizer/**` do not rebuild or redeploy the image (`paths-ignore` on `push`, deliberately not on `pull_request`).
+
 | Variable | Default | Meaning |
 |---|---|---|
 | `OPTIMIZER_SWEEP_ENABLED` | *(off)* | `true`/`1` starts the sweep loop (spends LLM tokens; needs `ANTHROPIC_API_KEY`) |
