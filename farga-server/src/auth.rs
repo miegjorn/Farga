@@ -9,13 +9,14 @@
 
 use axum::{
     body::{to_bytes, Body},
-    extract::{MatchedPath, Request, State},
+    extract::{ConnectInfo, MatchedPath, Request, State},
     http::{header, Method, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
 };
 use std::{
     collections::HashMap,
+    net::SocketAddr,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
@@ -216,6 +217,12 @@ fn unauthorized() -> Response {
 /// Max distinct `METHOD route` keys tracked; further ones share the `other` bucket.
 pub const MAX_TRACKED_ROUTES: usize = 64;
 const MAX_KEY_LEN: usize = 96;
+/// Max distinct (route, peer, user-agent, source) callers tracked; more share `other`.
+pub const MAX_TRACKED_CALLERS: usize = 32;
+const MAX_UA_LEN: usize = 64;
+const MAX_SOURCE_LEN: usize = 48;
+/// Optional header a well-behaved client can set to name itself.
+const SOURCE_HEADER: &str = "x-farga-source";
 /// Minimum gap between would-reject log lines for the same key.
 const LOG_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -226,6 +233,55 @@ pub struct AuthStats {
     would_reject_total: AtomicU64,
     mcp_uninspected_total: AtomicU64,
     routes: Mutex<HashMap<String, (u64, Option<Instant>)>>,
+    callers: Mutex<HashMap<CallerKey, (u64, String)>>,
+}
+
+/// Who sent a would-reject request. Never contains any token or request body.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Caller {
+    /// Peer IP (no port: ports are ephemeral). `unknown` without connect info.
+    pub peer: String,
+    /// Sanitised, truncated `User-Agent` (empty if absent).
+    pub user_agent: String,
+    /// Sanitised, truncated `X-Farga-Source` (empty if absent).
+    pub source: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CallerKey {
+    route: String,
+    caller: Caller,
+}
+
+/// Keep printable ASCII only (anything else becomes `?`), trim, truncate to `max` chars.
+fn sanitize(s: &str, max: usize) -> String {
+    s.chars()
+        .map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { '?' })
+        .take(max)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+impl Caller {
+    fn from_request(req: &Request) -> Self {
+        let hdr = |name: &str, max| {
+            req.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(|v| sanitize(v, max))
+                .unwrap_or_default()
+        };
+        Caller {
+            peer: req
+                .extensions()
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|c| c.0.ip().to_string())
+                .unwrap_or_else(|| "unknown".to_string()),
+            user_agent: hdr("user-agent", MAX_UA_LEN),
+            source: hdr(SOURCE_HEADER, MAX_SOURCE_LEN),
+        }
+    }
 }
 
 impl AuthStats {
@@ -249,9 +305,31 @@ impl AuthStats {
         }
     }
 
-    fn record(&self, method: &str, route: &str) {
+    /// Count one would-reject request from `caller` (bounded; extras share `other`).
+    pub fn record_caller(&self, route_key: &str, caller: &Caller) {
+        let mut m = self.callers.lock().unwrap_or_else(|e| e.into_inner());
+        let key = CallerKey { route: route_key.to_string(), caller: caller.clone() };
+        let key = if m.contains_key(&key) || m.len() < MAX_TRACKED_CALLERS {
+            key
+        } else {
+            CallerKey {
+                route: "other".to_string(),
+                caller: Caller { peer: "other".into(), ..Caller::default() },
+            }
+        };
+        let e = m.entry(key).or_insert((0, String::new()));
+        e.0 += 1;
+        e.1 = chrono::Utc::now().to_rfc3339();
+    }
+
+    fn record(&self, method: &str, route: &str, caller: &Caller) {
+        let route_key: String = format!("{method} {route}").chars().take(MAX_KEY_LEN).collect();
+        self.record_caller(&route_key, caller);
         if let Some(key) = self.record_at(method, route, Instant::now()) {
-            tracing::warn!("auth off: request would be rejected in enforce mode: {}", key);
+            tracing::warn!(
+                "auth off: request would be rejected in enforce mode: {} from {} (ua={:?} source={:?})",
+                key, caller.peer, caller.user_agent, caller.source
+            );
         }
     }
 
@@ -259,6 +337,20 @@ impl AuthStats {
         let m = self.routes.lock().unwrap_or_else(|e| e.into_inner());
         let by_route: serde_json::Map<String, serde_json::Value> =
             m.iter().map(|(k, v)| (k.clone(), serde_json::json!(v.0))).collect();
+        let mut callers: Vec<(String, Caller, u64, String)> = {
+            let c = self.callers.lock().unwrap_or_else(|e| e.into_inner());
+            c.iter().map(|(k, v)| (k.route.clone(), k.caller.clone(), v.0, v.1.clone())).collect()
+        };
+        callers.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+        let would_reject_sources: Vec<serde_json::Value> = callers
+            .into_iter()
+            .map(|(route, c, count, last_seen)| {
+                serde_json::json!({
+                    "route": route, "peer_ip": c.peer, "user_agent": c.user_agent,
+                    "source": c.source, "count": count, "last_seen": last_seen,
+                })
+            })
+            .collect();
         serde_json::json!({
             "mode": cfg.mode_name(),
             // "token": validity checked against the configured token; "presence": only that a
@@ -268,6 +360,8 @@ impl AuthStats {
             "mcp_uninspected_total": self.mcp_uninspected_total.load(Ordering::Relaxed),
             "by_route": by_route,
             "max_tracked_routes": MAX_TRACKED_ROUTES,
+            "would_reject_sources": would_reject_sources,
+            "max_tracked_callers": MAX_TRACKED_CALLERS,
         })
     }
 }
@@ -322,8 +416,9 @@ async fn observe(
     }
     let method = req.method().to_string();
     let route = route_of(&req);
+    let caller = Caller::from_request(&req);
     if req.uri().path() != "/mcp" {
-        stats.record(&method, &route);
+        stats.record(&method, &route, &caller);
         return next.run(req).await;
     }
     // /mcp: only write tool calls would be rejected. Inspect the body only when its declared
@@ -340,7 +435,7 @@ async fn observe(
                 return StatusCode::BAD_REQUEST.into_response();
             };
             if mcp_needs_auth(&bytes) {
-                stats.record(&method, &route);
+                stats.record(&method, &route, &caller);
             }
             next.run(Request::from_parts(parts, Body::from(bytes))).await
         }
@@ -519,6 +614,32 @@ mod tests {
         // very long keys are truncated
         st.record_at("POST", &"y".repeat(10_000), t0);
         assert!(st.routes.lock().unwrap().keys().all(|k| k.chars().count() <= MAX_KEY_LEN));
+    }
+
+    #[test]
+    fn sanitize_cleans_and_truncates() {
+        assert_eq!(sanitize("curl/8.0", 64), "curl/8.0");
+        assert_eq!(sanitize("a\nb\u{7f}c\u{e9}d", 64), "a?b?c?d");
+        assert_eq!(sanitize(&"x".repeat(500), 64).chars().count(), 64);
+        assert_eq!(sanitize("  padded  ", 64), "padded");
+    }
+
+    #[test]
+    fn caller_table_is_bounded_and_counts() {
+        let st = AuthStats::default();
+        let c = |ip: &str| Caller { peer: ip.into(), user_agent: "ua".into(), source: String::new() };
+        st.record_caller("POST /signals", &c("10.0.0.1"));
+        st.record_caller("POST /signals", &c("10.0.0.1"));
+        st.record_caller("POST /signals", &c("10.0.0.2"));
+        for i in 0..500 {
+            st.record_caller(&format!("POST /r{i}"), &c(&format!("10.1.{}.{}", i / 250, i % 250)));
+        }
+        let snap = st.snapshot(&AuthConfig::Off);
+        let list = snap["would_reject_sources"].as_array().unwrap();
+        assert!(list.len() <= MAX_TRACKED_CALLERS + 1, "len {}", list.len());
+        assert!(list.iter().any(|e| e["peer_ip"] == "other"));
+        let first = list.iter().find(|e| e["peer_ip"] == "10.0.0.1").unwrap();
+        assert_eq!(first["count"], 2);
     }
 
     #[test]

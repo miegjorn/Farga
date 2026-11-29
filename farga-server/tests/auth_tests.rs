@@ -295,3 +295,72 @@ async fn off_mode_oversized_mcp_body_is_left_untouched() {
     assert_eq!(st["would_reject_total"], 0);
     assert_eq!(st["mcp_uninspected_total"], 1);
 }
+
+// ── would-reject caller attribution (#32) ─────────────────────────────────────
+
+fn from_peer(mut r: Request<Body>, ip: &str, ua: Option<&str>, source: Option<&str>) -> Request<Body> {
+    use axum::extract::ConnectInfo;
+    let addr: std::net::SocketAddr = format!("{ip}:40000").parse().unwrap();
+    r.extensions_mut().insert(ConnectInfo(addr));
+    if let Some(ua) = ua {
+        r.headers_mut().insert("user-agent", ua.parse().unwrap());
+    }
+    if let Some(s) = source {
+        r.headers_mut().insert("x-farga-source", s.parse().unwrap());
+    }
+    r
+}
+
+#[tokio::test]
+async fn auth_status_attributes_would_reject_callers() {
+    let app = app(AuthConfig::Off).await;
+    for _ in 0..2 {
+        let r = from_peer(req("POST", "/signals", SIGNAL, None), "10.0.0.7", Some("curl/8.0"), Some("charradissa-dm"));
+        assert_eq!(status(&app, r).await, StatusCode::CREATED);
+    }
+    let r = from_peer(req("POST", "/signals", SIGNAL, None), "10.0.0.8", None, None);
+    assert_eq!(status(&app, r).await, StatusCode::CREATED);
+    // a caller that does send a bearer is never listed
+    let r = from_peer(req("POST", "/signals", SIGNAL, Some("Bearer ok")), "10.0.0.9", Some("good/1"), None);
+    assert_eq!(status(&app, r).await, StatusCode::CREATED);
+
+    let st = get_json(&app, "/auth/status").await;
+    let list = st["would_reject_sources"].as_array().unwrap();
+    assert_eq!(list.len(), 2, "{list:?}");
+    let a = list.iter().find(|e| e["peer_ip"] == "10.0.0.7").unwrap();
+    assert_eq!(a["count"], 2);
+    assert_eq!(a["route"], "POST /signals");
+    assert_eq!(a["user_agent"], "curl/8.0");
+    assert_eq!(a["source"], "charradissa-dm");
+    assert!(a["last_seen"].as_str().unwrap().contains('T'));
+    let b = list.iter().find(|e| e["peer_ip"] == "10.0.0.8").unwrap();
+    assert_eq!(b["user_agent"], "");
+    assert!(list.iter().all(|e| e["peer_ip"] != "10.0.0.9"));
+    assert_eq!(st["would_reject_total"], 3);
+}
+
+#[tokio::test]
+async fn auth_status_callers_are_bounded_and_sanitised_and_never_leak_tokens() {
+    let cfg = AuthConfig::from_parts(Some("off"), Some(TOKEN), None).unwrap();
+    let app = app(cfg).await;
+    for i in 0..100 {
+        let ua = format!("agent-{i}-{}", "z".repeat(300));
+        let r = from_peer(req("POST", "/signals", SIGNAL, Some("Bearer wrong-secret-abc")), &format!("10.9.0.{i}"), Some(&ua), None);
+        let _ = status(&app, r).await;
+    }
+    let st = get_json(&app, "/auth/status").await;
+    let list = st["would_reject_sources"].as_array().unwrap();
+    assert!(list.len() <= 33, "len {}", list.len());
+    assert!(list.iter().all(|e| e["user_agent"].as_str().unwrap().chars().count() <= 64));
+    let s = st.to_string();
+    assert!(!s.contains("wrong-secret-abc") && !s.contains(TOKEN));
+}
+
+#[tokio::test]
+async fn enforce_mode_status_has_no_sources() {
+    let app = app(AuthConfig::enforce(TOKEN)).await;
+    let r = from_peer(req("POST", "/signals", SIGNAL, None), "10.0.0.7", Some("x"), None);
+    assert_eq!(status(&app, r).await, StatusCode::UNAUTHORIZED);
+    let st = get_json(&app, "/auth/status").await;
+    assert_eq!(st["would_reject_sources"].as_array().unwrap().len(), 0);
+}
