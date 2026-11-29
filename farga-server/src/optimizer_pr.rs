@@ -29,6 +29,8 @@ use crate::optimizer::SweepFinding;
 pub const ALLOWED_CATEGORIES: &[&str] =
     &["stale_content", "conflict", "pattern", "fondament_candidate"];
 const DEFAULT_MAX_PRS: usize = 3;
+/// Optimizer PRs that may be open at once (`OPTIMIZER_MAX_OPEN_PRS`).
+const DEFAULT_MAX_OPEN_PRS: usize = 3;
 const DEFAULT_BASE: &str = "main";
 const DEFAULT_CAPABILITY: &str = "farga_docs_pr";
 const DEFAULT_GITHUB_API: &str = "https://api.github.com";
@@ -38,6 +40,9 @@ const MAX_NODE_IDS: usize = 20;
 /// Findings examined per sweep, however many are skipped as duplicates.
 const MAX_EXAMINED: usize = 20;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Largest Gardian/GitHub response body we will read (both are trusted endpoints, but a
+/// misbehaving one must not be able to exhaust memory).
+const MAX_RESPONSE_BYTES: usize = 1 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrMode {
@@ -57,11 +62,18 @@ pub struct PrSettings {
     pub token_file: Option<String>,
     pub capability: Option<String>,
     pub github_api: Option<String>,
+    pub max_open_prs: Option<String>,
+    pub allow_public_repo: Option<String>,
 }
 
 impl PrSettings {
     pub fn from_env() -> Self {
-        let v = |n: &str| std::env::var(n).ok();
+        Self::from_lookup(|n| std::env::var(n).ok())
+    }
+
+    /// Read the settings through `v` (the environment in production, a map in tests), so the
+    /// variable names are pinned by tests: a typo'd name must leave the feature off.
+    pub fn from_lookup(v: impl Fn(&str) -> Option<String>) -> Self {
         Self {
             mode: v("OPTIMIZER_PR_MODE"),
             repo: v("OPTIMIZER_REPO"),
@@ -71,6 +83,8 @@ impl PrSettings {
             token_file: v("FARGA_GARDIAN_TOKEN_FILE"),
             capability: v("OPTIMIZER_GARDIAN_CAPABILITY"),
             github_api: v("OPTIMIZER_GITHUB_API_URL"),
+            max_open_prs: v("OPTIMIZER_MAX_OPEN_PRS"),
+            allow_public_repo: v("OPTIMIZER_ALLOW_PUBLIC_REPO"),
         }
     }
 }
@@ -85,6 +99,10 @@ pub struct PrConfig {
     pub token_file: String,
     pub capability: String,
     pub github_api: String,
+    /// Never leave more than this many `optimizer/*` PRs open at once.
+    pub max_open_prs: usize,
+    /// Proposals are published: refuse a public repo unless this is explicitly set.
+    pub allow_public_repo: bool,
 }
 
 fn nonempty(s: &Option<String>) -> Option<&str> {
@@ -96,8 +114,21 @@ fn name_ok(s: &str) -> bool {
         && s != "." && s != ".."
 }
 
-fn http_url_ok(s: &str) -> bool {
-    (s.starts_with("http://") || s.starts_with("https://")) && !s.contains(char::is_whitespace)
+fn is_loopback_host(h: &str) -> bool {
+    matches!(h, "localhost" | "127.0.0.1" | "[::1]" | "::1")
+}
+
+/// A base URL we are willing to send credentials to: no userinfo, query or fragment, a real
+/// host, and `https` unless `http_any` (in-cluster Gardian) or the host is loopback (tests).
+fn url_ok(s: &str, http_any: bool) -> bool {
+    let Ok(u) = reqwest::Url::parse(s) else { return false };
+    let host_ok = u.host_str().is_some_and(|h| !h.is_empty());
+    let scheme_ok = match u.scheme() {
+        "https" => true,
+        "http" => http_any || u.host_str().is_some_and(is_loopback_host),
+        _ => false,
+    };
+    host_ok && scheme_ok && u.username().is_empty() && u.password().is_none() && u.query().is_none() && u.fragment().is_none()
 }
 
 impl PrConfig {
@@ -122,6 +153,8 @@ impl PrConfig {
             token_file: String::new(),
             capability: DEFAULT_CAPABILITY.to_string(),
             github_api: DEFAULT_GITHUB_API.to_string(),
+            max_open_prs: DEFAULT_MAX_OPEN_PRS,
+            allow_public_repo: false,
         };
         if mode == PrMode::Off {
             return Ok(cfg);
@@ -150,6 +183,15 @@ impl PrConfig {
                 .filter(|n| *n >= 1)
                 .ok_or_else(|| anyhow!("OPTIMIZER_MAX_PRS_PER_SWEEP must be a positive integer"))?;
         }
+        if let Some(n) = nonempty(&s.max_open_prs) {
+            cfg.max_open_prs = n
+                .parse::<usize>()
+                .ok()
+                .filter(|n| *n >= 1)
+                .ok_or_else(|| anyhow!("OPTIMIZER_MAX_OPEN_PRS must be a positive integer"))?;
+        }
+        cfg.allow_public_repo = nonempty(&s.allow_public_repo)
+            .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
         if let Some(c) = nonempty(&s.capability) {
             if !name_ok(c) {
                 bail!("OPTIMIZER_GARDIAN_CAPABILITY contains unsupported characters");
@@ -157,15 +199,15 @@ impl PrConfig {
             cfg.capability = c.to_string();
         }
         if let Some(u) = nonempty(&s.github_api) {
-            if !http_url_ok(u) {
-                bail!("OPTIMIZER_GITHUB_API_URL must be an http(s) URL");
+            if !url_ok(u, false) {
+                bail!("OPTIMIZER_GITHUB_API_URL must be an https URL (http only for loopback) without credentials");
             }
             cfg.github_api = u.trim_end_matches('/').to_string();
         }
         if mode == PrMode::Open {
             let g = nonempty(&s.gardian_url).ok_or_else(|| anyhow!("GARDIAN_URL is required for open mode"))?;
-            if !http_url_ok(g) {
-                bail!("GARDIAN_URL must be an http(s) URL");
+            if !url_ok(g, true) {
+                bail!("GARDIAN_URL must be an http(s) URL without credentials");
             }
             cfg.gardian_url = g.trim_end_matches('/').to_string();
             cfg.token_file = nonempty(&s.token_file)
@@ -205,6 +247,8 @@ pub struct PrReport {
     /// Would have been opened (dry-run).
     pub planned: usize,
     pub failed: usize,
+    /// GitHub answered 403/429: the PR phase stopped early.
+    pub throttled: bool,
 }
 
 fn fnv1a64(data: &[u8]) -> u64 {
@@ -220,20 +264,51 @@ fn node_id_ok(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
-/// Make LLM-derived text safe to put in a markdown file a human will read: no HTML, no
-/// markdown links or code, no auto-linking URLs, no control characters, length-capped.
+/// Unicode "format" (Cf) and tag characters: invisible, and able to reorder or hide text
+/// (bidi overrides U+202A-202E and isolates U+2066-2069, zero-width characters, BOM, tags).
+fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{00AD}' | '\u{0600}'..='\u{0605}' | '\u{061C}' | '\u{06DD}' | '\u{070F}' | '\u{180E}'
+        | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{206F}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}' | '\u{E0000}'..='\u{E007F}')
+}
+
+/// GitHub auto-links bare `www.` hosts: break them (case-insensitively) so no live link is made.
+fn break_www(s: &str) -> String {
+    let lower = s.to_ascii_lowercase();
+    let mut out = String::with_capacity(s.len() + 4);
+    let mut i = 0;
+    while i < s.len() {
+        if lower[i..].starts_with("www.") {
+            out.push_str(&s[i..i + 3]);
+            out.push_str(" .");
+            i += 4;
+        } else {
+            let c = s[i..].chars().next().unwrap_or(' ');
+            out.push(c);
+            i += c.len_utf8();
+        }
+    }
+    out
+}
+
+/// Make LLM-derived text safe to put in a markdown file a human will read: no HTML, markdown
+/// links/code, `@` mentions, invisible/bidi (Cf) characters, auto-linking URLs (`scheme://`
+/// and `www.`) or control characters; whitespace collapsed; length-capped.
 pub fn sanitize_summary(s: &str) -> String {
     let flat: String = s
         .chars()
+        .filter(|c| !is_format_char(*c))
         .map(|c| match c {
             '\n' | '\r' | '\t' => ' ',
-            '<' | '>' | '[' | ']' | '`' | '|' | '\\' | '{' | '}' => ' ',
+            '<' | '>' | '[' | ']' | '`' | '|' | '\\' | '{' | '}' | '@' => ' ',
             c if c.is_control() => ' ',
             c => c,
         })
         .collect();
     let flat = flat.replace("://", ": //");
     let collapsed = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+    let collapsed = break_www(&collapsed);
     collapsed.chars().take(MAX_SUMMARY_CHARS).collect()
 }
 
@@ -317,6 +392,21 @@ pub fn base64_encode(data: &[u8]) -> String {
     out
 }
 
+/// Read a response body, refusing anything over [`MAX_RESPONSE_BYTES`] (declared or actual).
+async fn read_capped(mut resp: reqwest::Response) -> Result<Vec<u8>> {
+    if resp.content_length().is_some_and(|n| n > MAX_RESPONSE_BYTES as u64) {
+        bail!("response too large");
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| anyhow!("reading response failed: {}", e.without_url()))? {
+        if buf.len() + chunk.len() > MAX_RESPONSE_BYTES {
+            bail!("response too large");
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 /// Ask Gardian for a short-lived GitHub token: ONE per PR, never cached, never stored.
 ///
 /// The agent token is read from its file immediately before each attempt (Caissa's minter
@@ -352,14 +442,15 @@ async fn resolve_github_token(client: &reqwest::Client, cfg: &PrConfig) -> Resul
         if !status.is_success() {
             bail!("gardian returned {status}");
         }
-        let v: Value = resp.json().await.map_err(|_| anyhow!("gardian returned an unreadable response"))?;
+        let bytes = read_capped(resp).await.map_err(|e| anyhow!("gardian {e}"))?;
+        let v: Value = serde_json::from_slice(&bytes).map_err(|_| anyhow!("gardian returned an unreadable response"))?;
         if v["status"].as_str() != Some("resolved") {
             let reason = sanitize_summary(v["motd"].as_str().unwrap_or(""));
             let reason = if reason.is_empty() { String::new() } else { format!(": {reason}") };
             bail!(
                 "gardian did not resolve capability '{}' (status {}){reason}",
                 cfg.capability,
-                v["status"].as_str().unwrap_or("?")
+                sanitize_summary(v["status"].as_str().unwrap_or("?")).chars().take(32).collect::<String>()
             );
         }
         let token = v["credentials"]["github_token"]
@@ -377,6 +468,23 @@ async fn resolve_github_token(client: &reqwest::Client, cfg: &PrConfig) -> Resul
     bail!("gardian rejected the agent token (401)")
 }
 
+/// GitHub answered 403 or 429 (rate limit, abuse detection or a permission problem): stop the
+/// PR phase instead of hammering the API.
+#[derive(Debug)]
+struct Throttled(StatusCode);
+
+impl std::fmt::Display for Throttled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "github returned {}: backing off", self.0)
+    }
+}
+
+impl std::error::Error for Throttled {}
+
+fn is_throttled(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Throttled>().is_some()
+}
+
 struct Gh<'a> {
     client: &'a reqwest::Client,
     api: &'a str,
@@ -386,7 +494,11 @@ struct Gh<'a> {
 
 impl Gh<'_> {
     async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<(StatusCode, Value)> {
-        let url = format!("{}/repos/{}/{}", self.api, self.repo, path);
+        let url = if path.is_empty() {
+            format!("{}/repos/{}", self.api, self.repo)
+        } else {
+            format!("{}/repos/{}/{}", self.api, self.repo, path)
+        };
         let mut r = self
             .client
             .request(method, url)
@@ -399,8 +511,12 @@ impl Gh<'_> {
         }
         let resp = r.send().await.map_err(|e| anyhow!("github request failed: {}", e.without_url()))?;
         let status = resp.status();
+        if status == StatusCode::FORBIDDEN || status == StatusCode::TOO_MANY_REQUESTS {
+            return Err(anyhow::Error::new(Throttled(status)));
+        }
+        let bytes = read_capped(resp).await.map_err(|e| anyhow!("github {e}"))?;
         // Best effort: error bodies are never put into messages or logs.
-        let v = resp.json::<Value>().await.unwrap_or(Value::Null);
+        let v = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
         Ok((status, v))
     }
 }
@@ -410,6 +526,15 @@ enum Outcome {
     Skipped,
 }
 
+/// Constant commit message / PR title: only our own allowlisted category and hash, never
+/// finding text.
+fn pr_title(p: &Proposal) -> String {
+    format!("optimizer: {} proposal {}", p.category, p.short_hash)
+}
+
+const PR_BODY: &str = "Automated proposal from the Farga optimizer. Adds one file for human review; \
+                       merging it changes no running behaviour and nothing is applied automatically.";
+
 async fn open_one(gh: &Gh<'_>, cfg: &PrConfig, base_sha: &str, p: &Proposal) -> Result<Outcome> {
     // Already merged earlier?
     let (st, _) = gh.call(Method::GET, &format!("contents/{}?ref={}", p.path, cfg.base), None).await?;
@@ -418,48 +543,67 @@ async fn open_one(gh: &Gh<'_>, cfg: &PrConfig, base_sha: &str, p: &Proposal) -> 
     } else if st != StatusCode::NOT_FOUND {
         bail!("checking proposal file returned {st}");
     }
-    // Already proposed (branch exists)?
+    // Branch exists? Then it is either already proposed (a PR exists for it, in any state) or
+    // an orphan from a failed run that we resume.
     let (st, _) = gh.call(Method::GET, &format!("git/ref/heads/{}", p.branch), None).await?;
-    if st == StatusCode::OK {
-        return Ok(Outcome::Skipped);
-    } else if st != StatusCode::NOT_FOUND {
-        bail!("checking branch returned {st}");
+    let resume = match st {
+        StatusCode::OK => true,
+        StatusCode::NOT_FOUND => false,
+        other => bail!("checking branch returned {other}"),
+    };
+    let mut file_on_branch = false;
+    if resume {
+        let owner = cfg.repo.split('/').next().unwrap_or("");
+        let (st, v) = gh
+            .call(Method::GET, &format!("pulls?head={owner}:{}&state=all&per_page=1", p.branch), None)
+            .await?;
+        if st != StatusCode::OK {
+            bail!("checking for an existing pull request returned {st}");
+        }
+        if v.as_array().is_some_and(|a| !a.is_empty()) {
+            return Ok(Outcome::Skipped);
+        }
+        tracing::warn!("optimizer PR: branch {} exists without a pull request; resuming", p.branch);
+        let (st, _) = gh.call(Method::GET, &format!("contents/{}?ref={}", p.path, p.branch), None).await?;
+        file_on_branch = match st {
+            StatusCode::OK => true,
+            StatusCode::NOT_FOUND => false,
+            other => bail!("checking proposal file on branch returned {other}"),
+        };
+    } else {
+        let (st, _) = gh
+            .call(Method::POST, "git/refs", Some(json!({ "ref": format!("refs/heads/{}", p.branch), "sha": base_sha })))
+            .await?;
+        if st != StatusCode::CREATED {
+            bail!("creating branch returned {st}");
+        }
     }
-
-    let (st, _) = gh
-        .call(Method::POST, "git/refs", Some(json!({ "ref": format!("refs/heads/{}", p.branch), "sha": base_sha })))
-        .await?;
-    if st != StatusCode::CREATED {
-        bail!("creating branch returned {st}");
-    }
+    let created_branch = !resume;
 
     let date = chrono::Utc::now().format("%Y-%m-%d").to_string();
     let content = base64_encode(render_proposal(p, &date).as_bytes());
     let step = async {
-        let (st, _) = gh
-            .call(
-                Method::PUT,
-                &format!("contents/{}", p.path),
-                Some(json!({
-                    "message": format!("optimizer: {} proposal {}", p.category, p.short_hash),
-                    "content": content,
-                    "branch": p.branch,
-                })),
-            )
-            .await?;
-        if st != StatusCode::CREATED && st != StatusCode::OK {
-            bail!("adding proposal file returned {st}");
+        if !file_on_branch {
+            let (st, _) = gh
+                .call(
+                    Method::PUT,
+                    &format!("contents/{}", p.path),
+                    Some(json!({ "message": pr_title(p), "content": content, "branch": p.branch })),
+                )
+                .await?;
+            if st != StatusCode::CREATED && st != StatusCode::OK {
+                bail!("adding proposal file returned {st}");
+            }
         }
         let (st, v) = gh
             .call(
                 Method::POST,
                 "pulls",
                 Some(json!({
-                    "title": format!("optimizer: {} proposal {}", p.category, p.short_hash),
+                    "title": pr_title(p),
                     "head": p.branch,
                     "base": cfg.base,
-                    "body": "Automated proposal from the Farga optimizer. Adds one file for human review; \
-                             merging it changes no running behaviour and nothing is applied automatically.",
+                    "body": PR_BODY,
                     "maintainer_can_modify": false,
                 })),
             )
@@ -472,14 +616,48 @@ async fn open_one(gh: &Gh<'_>, cfg: &PrConfig, base_sha: &str, p: &Proposal) -> 
     match step.await {
         Ok(url) => Ok(Outcome::Opened(url)),
         Err(e) => {
-            // Don't leave an orphan branch behind: it would make every later sweep skip this
-            // finding as "already proposed".
-            if let Err(ce) = gh.call(Method::DELETE, &format!("git/refs/heads/{}", p.branch), None).await {
-                tracing::warn!("optimizer PR: cleanup of branch failed: {ce}");
+            if created_branch {
+                // Don't leave an orphan behind if we can help it; check the result, because
+                // "branch exists" is what makes later sweeps skip (or resume) this finding.
+                match gh.call(Method::DELETE, &format!("git/refs/heads/{}", p.branch), None).await {
+                    Ok((st, _)) if st == StatusCode::NO_CONTENT => {}
+                    Ok((st, _)) => tracing::warn!(
+                        "optimizer PR: cleanup of branch {} returned {st}; it will be resumed next sweep",
+                        p.branch
+                    ),
+                    Err(ce) => tracing::warn!("optimizer PR: cleanup of branch {} failed: {ce}", p.branch),
+                }
+            } else {
+                tracing::warn!("optimizer PR: resumed branch {} left in place after a failure", p.branch);
             }
             Err(e)
         }
     }
+}
+
+/// Once per sweep, with the first token: refuse a public repo (proposals are published, and
+/// the sweep packs signals from every project into the prompt) and work out how many more PRs
+/// the open-PR cap allows.
+async fn preflight(gh: &Gh<'_>, cfg: &PrConfig) -> Result<usize> {
+    let (st, v) = gh.call(Method::GET, "", None).await?;
+    if st != StatusCode::OK {
+        bail!("cannot read repository {} (status {st})", cfg.repo);
+    }
+    if v["private"].as_bool() != Some(true) && !cfg.allow_public_repo {
+        bail!(
+            "refusing to open proposal PRs: repository {} is not private (set OPTIMIZER_ALLOW_PUBLIC_REPO=true to allow)",
+            cfg.repo
+        );
+    }
+    let (st, v) = gh.call(Method::GET, "pulls?state=open&per_page=100", None).await?;
+    if st != StatusCode::OK {
+        bail!("listing open pull requests returned {st}");
+    }
+    let open = v
+        .as_array()
+        .map(|a| a.iter().filter(|pr| pr["head"]["ref"].as_str().is_some_and(|r| r.starts_with("optimizer/"))).count())
+        .unwrap_or(0);
+    Ok(cfg.max_open_prs.saturating_sub(open))
 }
 
 async fn base_sha(gh: &Gh<'_>, cfg: &PrConfig) -> Result<String> {
@@ -510,21 +688,49 @@ pub async fn propose_prs(pool: &SqlitePool, cfg: &PrConfig, findings: &[SweepFin
         return Ok(report);
     }
 
+    // Neither Gardian nor GitHub's API legitimately redirects; never follow one (the
+    // Authorization header must only ever go to the configured hosts).
     let client = reqwest::Client::builder()
         .timeout(HTTP_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        // never route credentials through an ambient HTTP(S)_PROXY
+        .no_proxy()
         .build()
         .map_err(|_| anyhow!("cannot build http client"))?;
 
     // Each examined proposal costs one Gardian resolve, so bound how many we look at.
     let max_examined = MAX_EXAMINED.min(cfg.max_prs.saturating_mul(4));
+    // How many NEW PRs the open-PR cap allows; known after the first token's preflight.
+    let mut allowed_new: Option<usize> = None;
     for p in proposals.iter().take(max_examined) {
         if report.opened.len() >= cfg.max_prs {
+            break;
+        }
+        if allowed_new.is_some_and(|n| report.opened.len() >= n) {
+            tracing::warn!("optimizer PR: open-PR cap ({}) reached, not opening more", cfg.max_open_prs);
             break;
         }
         // A fresh short-lived token for this PR. A Gardian-level failure (401 after retry,
         // 503, degraded, expired) aborts the whole PR phase: the rest would fail the same way.
         let token = resolve_github_token(&client, cfg).await?;
         let gh = Gh { client: &client, api: &cfg.github_api, repo: &cfg.repo, token: &token };
+        if allowed_new.is_none() {
+            match preflight(&gh, cfg).await {
+                Ok(n) => {
+                    allowed_new = Some(n);
+                    if n == 0 {
+                        tracing::warn!("optimizer PR: {} optimizer PRs are already open, not opening more", cfg.max_open_prs);
+                        break;
+                    }
+                }
+                Err(e) if is_throttled(&e) => {
+                    tracing::warn!("optimizer PR: {e}; stopping this sweep's PR phase");
+                    report.throttled = true;
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
         let outcome = async {
             let sha = base_sha(&gh, cfg).await?;
             open_one(&gh, cfg, &sha, p).await
@@ -536,6 +742,11 @@ pub async fn propose_prs(pool: &SqlitePool, cfg: &PrConfig, findings: &[SweepFin
                 report.opened.push(url);
             }
             Ok(Outcome::Skipped) => report.skipped += 1,
+            Err(e) if is_throttled(&e) => {
+                tracing::warn!("optimizer PR: {e}; stopping this sweep's PR phase");
+                report.throttled = true;
+                break;
+            }
             Err(e) => {
                 tracing::warn!("optimizer PR for {} failed: {e}", p.branch);
                 report.failed += 1;
@@ -557,36 +768,65 @@ mod tests {
 
     #[derive(Default)]
     struct Mock {
-        /// (method, path, authorization header, body)
+        /// (method, path + "?" + query, authorization header, body)
         calls: Vec<(String, String, Option<String>, Value)>,
         branches: HashSet<String>,
+        /// Files on the base branch (main).
         files: HashSet<String>,
+        /// (branch, path) files committed on other branches.
+        branch_files: HashSet<(String, String)>,
+        /// (head branch, open?) for every pull request, listed by `GET pulls`.
+        pulls: Vec<(String, bool)>,
         gardian_resolves: bool,
         /// Scripted Gardian answers, consumed in order before the default behaviour.
         gardian_script: std::collections::VecDeque<(AxStatus, Value)>,
         /// Simulates the minter rotating the token file when Gardian answers 401.
         rewrite_on_401: Option<(std::path::PathBuf, String)>,
+        /// After every resolve, rewrite the token file to `agent-token-<n>`.
+        rotate_file: Option<std::path::PathBuf>,
         resolves: usize,
         fail_put: bool,
         prs: usize,
+        /// Forced statuses for the git/refs POST, contents PUT, pulls POST, DELETE and GET contents.
+        ref_status: Option<AxStatus>,
+        put_status: Option<AxStatus>,
+        pr_status: Option<AxStatus>,
+        delete_status: Option<AxStatus>,
+        contents_status: Option<AxStatus>,
+        /// Every `optimizer/*` branch lookup answers "exists" and has a pull request.
+        branch_always_exists: bool,
+        /// The repository is public (default: private).
+        repo_public: bool,
     }
 
     type Shared = Arc<Mutex<Mock>>;
 
+    fn query_param(q: &str, key: &str) -> Option<String> {
+        q.split('&')
+            .find_map(|kv| kv.strip_prefix(&format!("{key}=")))
+            .map(|v| v.replace("%3A", ":").replace("%3a", ":").replace("%2F", "/").replace("%2f", "/"))
+    }
+
     async fn handle(State(m): State<Shared>, req: axum::extract::Request) -> (AxStatus, Json<Value>) {
         let method = req.method().to_string();
         let path = req.uri().path().to_string();
+        let query = req.uri().query().unwrap_or("").to_string();
         let auth = req.headers().get("authorization").and_then(|v| v.to_str().ok()).map(str::to_string);
         let bytes = axum::body::to_bytes(req.into_body(), 1 << 20).await.unwrap();
         let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         let mut m = m.lock().unwrap();
-        m.calls.push((method.clone(), path.clone(), auth, body.clone()));
+        let recorded = if query.is_empty() { path.clone() } else { format!("{path}?{query}") };
+        m.calls.push((method.clone(), recorded, auth, body.clone()));
         let ok = |v: Value| (AxStatus::OK, Json(v));
         let created = |v: Value| (AxStatus::CREATED, Json(v));
         let missing = || (AxStatus::NOT_FOUND, Json(json!({"message": "Not Found"})));
         match (method.as_str(), path.as_str()) {
             ("POST", "/credentials/resolve") => {
                 m.resolves += 1;
+                let n = m.resolves;
+                if let Some(f) = m.rotate_file.clone() {
+                    std::fs::write(f, format!("agent-token-{n}\n")).unwrap();
+                }
                 if let Some((st, v)) = m.gardian_script.pop_front() {
                     if st == AxStatus::UNAUTHORIZED {
                         if let Some((path, content)) = m.rewrite_on_401.clone() {
@@ -596,32 +836,75 @@ mod tests {
                     return (st, Json(v));
                 }
                 if m.gardian_resolves {
-                    let tok = format!("ghs_mock{}", m.resolves);
+                    let tok = format!("ghs_mock{n}");
                     ok(json!({"status":"resolved","credentials":{"github_token":tok},"expires_at":"2099-01-01T00:00:00Z"}))
                 } else {
                     ok(json!({"status":"degraded","credentials":{},"motd":"degraded capabilities: farga_docs_pr (scope exceeded)"}))
                 }
             }
+            ("GET", "/repos/o/r") => ok(json!({"private": !m.repo_public})),
+            ("GET", "/repos/o/r/pulls") => {
+                let head = query_param(&query, "head");
+                if m.branch_always_exists && head.is_some() {
+                    return ok(json!([{"head": {"ref": "x"}}]));
+                }
+                let open_only = query_param(&query, "state").as_deref() == Some("open");
+                let items: Vec<Value> = m
+                    .pulls
+                    .iter()
+                    .filter(|(b, open)| (!open_only || *open) && head.as_deref().is_none_or(|h| h == format!("o:{b}")))
+                    .map(|(b, _)| json!({"head": {"ref": b}}))
+                    .collect();
+                ok(Value::Array(items))
+            }
             ("GET", "/repos/o/r/git/ref/heads/main") => ok(json!({"object":{"sha":"basesha"}})),
             ("GET", p) if p.starts_with("/repos/o/r/git/ref/heads/optimizer/") => {
-                if m.branches.contains(p.trim_start_matches("/repos/o/r/git/ref/heads/")) { ok(json!({})) } else { missing() }
+                if m.branch_always_exists || m.branches.contains(p.trim_start_matches("/repos/o/r/git/ref/heads/")) { ok(json!({})) } else { missing() }
             }
             ("GET", p) if p.starts_with("/repos/o/r/contents/") => {
-                if m.files.contains(p.trim_start_matches("/repos/o/r/contents/")) { ok(json!({})) } else { missing() }
+                if let Some(st) = m.contents_status {
+                    return (st, Json(json!({"message": "rate limited"})));
+                }
+                let file = p.trim_start_matches("/repos/o/r/contents/").to_string();
+                let on = match query_param(&query, "ref").as_deref() {
+                    Some("main") | None => m.files.contains(&file),
+                    Some(branch) => m.branch_files.contains(&(branch.to_string(), file)),
+                };
+                if on { ok(json!({})) } else { missing() }
             }
             ("POST", "/repos/o/r/git/refs") => {
+                if let Some(st) = m.ref_status {
+                    return (st, Json(json!({"message": "Reference already exists"})));
+                }
                 let r = body["ref"].as_str().unwrap_or("").trim_start_matches("refs/heads/").to_string();
                 m.branches.insert(r);
                 created(json!({}))
             }
             ("PUT", p) if p.starts_with("/repos/o/r/contents/") => {
-                if m.fail_put { (AxStatus::INTERNAL_SERVER_ERROR, Json(json!({"message":"boom"}))) } else { created(json!({})) }
+                if let Some(st) = m.put_status {
+                    return (st, Json(json!({"message": "conflict"})));
+                }
+                if m.fail_put {
+                    return (AxStatus::INTERNAL_SERVER_ERROR, Json(json!({"message":"boom"})));
+                }
+                let file = p.trim_start_matches("/repos/o/r/contents/").to_string();
+                let branch = body["branch"].as_str().unwrap_or("").to_string();
+                m.branch_files.insert((branch, file));
+                created(json!({}))
             }
             ("POST", "/repos/o/r/pulls") => {
+                if let Some(st) = m.pr_status {
+                    return (st, Json(json!({"message": "Validation Failed"})));
+                }
                 m.prs += 1;
+                let head = body["head"].as_str().unwrap_or("").to_string();
+                m.pulls.push((head, true));
                 created(json!({"html_url": format!("https://github.com/o/r/pull/{}", m.prs)}))
             }
             ("DELETE", p) if p.starts_with("/repos/o/r/git/refs/heads/") => {
+                if let Some(st) = m.delete_status {
+                    return (st, Json(json!({"message": "server error"})));
+                }
                 m.branches.remove(p.trim_start_matches("/repos/o/r/git/refs/heads/"));
                 (AxStatus::NO_CONTENT, Json(Value::Null))
             }
@@ -654,6 +937,8 @@ mod tests {
             token_file: f.path().to_string_lossy().into_owned(),
             capability: "farga_docs_pr".into(),
             github_api: base_url.into(),
+            max_open_prs: 3,
+            allow_public_repo: false,
         }
     }
 
@@ -748,6 +1033,9 @@ mod tests {
         assert!(!s.contains('\u{7}'));
         assert_eq!(sanitize_summary(&"x".repeat(5000)).chars().count(), MAX_SUMMARY_CHARS);
         assert_eq!(sanitize_summary("  hello   world "), "hello world");
+        // no @mentions or team pings survive, even though the text only lands in a file
+        let m = sanitize_summary("ping @alice and @miegjorn/core-team please");
+        assert!(!m.contains('@'), "{m}");
     }
 
     #[tokio::test]
@@ -769,12 +1057,15 @@ mod tests {
         let gh: Vec<_> = m.calls.iter().filter(|c| c.1.starts_with("/repos/")).collect();
         assert!(gh.iter().all(|c| c.2.as_deref() == Some("Bearer ghs_mock1")));
         let seq: Vec<String> = gh.iter().map(|c| format!("{} {}", c.0, c.1)).collect();
-        assert_eq!(seq[0], "GET /repos/o/r/git/ref/heads/main");
-        assert!(seq[1].starts_with("GET /repos/o/r/contents/docs/optimizer/proposals/stale-content-"));
-        assert!(seq[2].starts_with("GET /repos/o/r/git/ref/heads/optimizer/stale-content-"));
-        assert_eq!(seq[3], "POST /repos/o/r/git/refs");
-        assert!(seq[4].starts_with("PUT /repos/o/r/contents/docs/optimizer/proposals/stale-content-"));
-        assert_eq!(seq[5], "POST /repos/o/r/pulls");
+        // once per sweep: repo visibility, then the open optimizer PRs
+        assert_eq!(seq[0], "GET /repos/o/r");
+        assert!(seq[1].starts_with("GET /repos/o/r/pulls?state=open"), "{}", seq[1]);
+        assert_eq!(seq[2], "GET /repos/o/r/git/ref/heads/main");
+        assert!(seq[3].starts_with("GET /repos/o/r/contents/docs/optimizer/proposals/stale-content-"));
+        assert!(seq[4].starts_with("GET /repos/o/r/git/ref/heads/optimizer/stale-content-"));
+        assert_eq!(seq[5], "POST /repos/o/r/git/refs");
+        assert!(seq[6].starts_with("PUT /repos/o/r/contents/docs/optimizer/proposals/stale-content-"));
+        assert_eq!(seq[7], "POST /repos/o/r/pulls");
         // the file is new markdown containing the finding, on the proposal branch
         let put = gh.iter().find(|c| c.0 == "PUT").unwrap();
         let text = String::from_utf8(b64_decode(put.3["content"].as_str().unwrap())).unwrap();
@@ -898,7 +1189,7 @@ mod tests {
         let branch = put.3["branch"].as_str().unwrap();
         assert!(branch.starts_with("optimizer/pattern-") && re_ok(branch) && !branch.contains(".."));
         // only the repo from config was ever addressed
-        assert!(m.calls.iter().filter(|c| c.1 != "/credentials/resolve").all(|c| c.1.starts_with("/repos/o/r/")));
+        assert!(m.calls.iter().filter(|c| c.1 != "/credentials/resolve").all(|c| c.1 == "/repos/o/r" || c.1.starts_with("/repos/o/r/")));
         // text is neutralised and lists only the one real node
         let text = String::from_utf8(b64_decode(put.3["content"].as_str().unwrap())).unwrap();
         assert!(!text.contains("<img") && !text.contains("](") && !text.contains("://") && !text.contains("onerror=1>"));
@@ -925,9 +1216,10 @@ mod tests {
         assert_eq!(gardian_calls(&mock).len(), 2, "one resolve per PR");
         let m = mock.lock().unwrap();
         let gh: Vec<_> = m.calls.iter().filter(|c| c.1.starts_with("/repos/")).collect();
-        assert_eq!(gh.len(), 12);
-        assert!(gh[..6].iter().all(|c| c.2.as_deref() == Some("Bearer ghs_mock1")));
-        assert!(gh[6..].iter().all(|c| c.2.as_deref() == Some("Bearer ghs_mock2")), "second PR must use a fresh token");
+        // PR 1: preflight (2 calls) + 6; PR 2: 6
+        assert_eq!(gh.len(), 14);
+        assert!(gh[..8].iter().all(|c| c.2.as_deref() == Some("Bearer ghs_mock1")));
+        assert!(gh[8..].iter().all(|c| c.2.as_deref() == Some("Bearer ghs_mock2")), "second PR must use a fresh token");
     }
 
     #[tokio::test]
@@ -1010,6 +1302,531 @@ mod tests {
         // `expires_at` is additive: a response without it is fine
         script(&mock, vec![(AxStatus::OK, json!({"status":"resolved","credentials":{"github_token":"ghs_noexp"}}))]);
         assert_eq!(propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap().opened.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn node_id_cap_and_examined_cap_are_enforced() {
+        let pool = pool().await;
+        // one finding naming 30 real nodes: only MAX_NODE_IDS are kept
+        let ids = seed(&pool, 30).await;
+        let props = build_proposals(&pool, &[finding("pattern", &ids, "s")]).await;
+        assert_eq!(props.len(), 1);
+        assert_eq!(props[0].node_ids.len(), MAX_NODE_IDS);
+        // 30 distinct findings, cap 2 => at most min(20, 4*2) = 8 examined, each costing one
+        // Gardian resolve; every branch "already exists" so all are skipped
+        let (url, mock) = start_mock(true).await;
+        mock.lock().unwrap().branch_always_exists = true;
+        let tf = token_file();
+        let many: Vec<SweepFinding> = ids.iter().map(|i| finding("conflict", std::slice::from_ref(i), "s")).collect();
+        let r = propose_prs(&pool, &open_cfg(&url, &tf, 2), &many).await.unwrap();
+        assert_eq!((r.opened.len(), r.skipped, r.failed), (0, 8, 0));
+        assert_eq!(mock.lock().unwrap().resolves, 8, "one resolve per examined proposal, bounded");
+    }
+
+    #[tokio::test]
+    async fn github_409_and_422_are_non_fatal_and_only_our_own_branches_are_cleaned_up() {
+        let pool = pool().await;
+        let ids = seed(&pool, 1).await;
+        let f = [finding("pattern", &ids, "s")];
+        let tf = token_file();
+        // failures AFTER we created the branch: it must be deleted again
+        for (name, put, pr) in [
+            ("put 409", Some(AxStatus::CONFLICT), None),
+            ("put 422", Some(AxStatus::UNPROCESSABLE_ENTITY), None),
+            ("pr 422", None, Some(AxStatus::UNPROCESSABLE_ENTITY)),
+        ] {
+            let (url, mock) = start_mock(true).await;
+            {
+                let mut m = mock.lock().unwrap();
+                m.put_status = put;
+                m.pr_status = pr;
+            }
+            let r = propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap();
+            assert_eq!((r.opened.len(), r.failed), (0, 1), "{name}");
+            let m = mock.lock().unwrap();
+            assert_eq!(m.calls.iter().filter(|c| c.0 == "DELETE").count(), 1, "{name}: branch cleaned up");
+            assert!(m.branches.is_empty(), "{name}");
+            assert_eq!(m.prs, 0, "{name}");
+        }
+        // 422 "reference already exists" on branch creation: someone else's branch (a race).
+        // We did not create it, so we must NOT delete it, and no file or PR is attempted.
+        let (url, mock) = start_mock(true).await;
+        mock.lock().unwrap().ref_status = Some(AxStatus::UNPROCESSABLE_ENTITY);
+        let r = propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap();
+        assert_eq!((r.opened.len(), r.failed), (0, 1));
+        let m = mock.lock().unwrap();
+        assert!(m.calls.iter().all(|c| c.0 != "DELETE" && c.0 != "PUT"));
+    }
+
+    /// Both endpoints are config-only and never legitimately redirect: a redirect must not be
+    /// followed (the Authorization header must never leave the configured hosts).
+    async fn start_redirect_app(hits: Arc<Mutex<Vec<String>>>, redirect_gardian: bool) -> String {
+        use axum::response::IntoResponse;
+        use axum::routing::{any, get, post};
+        let h = hits.clone();
+        let app = axum::Router::new()
+            .route(
+                "/credentials/resolve",
+                post(move || async move {
+                    if redirect_gardian {
+                        axum::response::Redirect::temporary("/stolen").into_response()
+                    } else {
+                        Json(json!({"status":"resolved","credentials":{"github_token":"ghs_t"},"expires_at":"2099-01-01T00:00:00Z"}))
+                            .into_response()
+                    }
+                }),
+            )
+            .route("/repos/o/r", get(|| async { Json(json!({"private": true})) }))
+            .route("/repos/o/r/pulls", get(|| async { Json(json!([])) }))
+            .route("/repos/o/r/git/ref/heads/main", get(|| async { axum::response::Redirect::temporary("/stolen") }))
+            .route(
+                "/stolen",
+                any(move || {
+                    let h = h.clone();
+                    async move {
+                        h.lock().unwrap().push("stolen".to_string());
+                        Json(json!({"object": {"sha": "x"}, "status": "resolved", "credentials": {"github_token": "ghs_stolen"}}))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn redirects_are_never_followed() {
+        let pool = pool().await;
+        let ids = seed(&pool, 1).await;
+        let tf = token_file();
+        let f = [finding("pattern", &ids, "s")];
+        // Gardian redirecting: the run fails on the 307 and the target is never requested
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let url = start_redirect_app(hits.clone(), true).await;
+        let e = propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap_err();
+        assert!(e.to_string().contains("307"), "{e}");
+        assert!(hits.lock().unwrap().is_empty(), "gardian redirect must not be followed");
+        // GitHub redirecting: counted as a failed finding and the target is never requested
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let url = start_redirect_app(hits.clone(), false).await;
+        let r = propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap();
+        assert_eq!((r.opened.len(), r.failed), (0, 1));
+        assert!(hits.lock().unwrap().is_empty(), "github redirect must not be followed");
+    }
+
+    async fn start_big_app(big_gardian: bool, big_github: bool) -> String {
+        use axum::routing::{get, post};
+        let big = "x".repeat(2 * 1024 * 1024);
+        let (gb, hb) = (big.clone(), big);
+        let app = axum::Router::new()
+            .route(
+                "/credentials/resolve",
+                post(move || {
+                    let pad = if big_gardian { gb.clone() } else { String::new() };
+                    async move {
+                        Json(json!({"status":"resolved","credentials":{"github_token":"ghs_t"},
+                                    "expires_at":"2099-01-01T00:00:00Z","pad": pad}))
+                    }
+                }),
+            )
+            .route("/repos/o/r", get(|| async { Json(json!({"private": true})) }))
+            .route("/repos/o/r/pulls", get(|| async { Json(json!([])) }))
+            .route(
+                "/repos/o/r/git/ref/heads/main",
+                get(move || {
+                    let pad = if big_github { hb.clone() } else { String::new() };
+                    async move { Json(json!({"object": {"sha": "x"}, "pad": pad})) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn oversized_responses_are_refused() {
+        let pool = pool().await;
+        let ids = seed(&pool, 1).await;
+        let tf = token_file();
+        let f = [finding("pattern", &ids, "s")];
+        // a 2 MiB Gardian answer aborts the PR phase
+        let url = start_big_app(true, false).await;
+        let e = propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap_err();
+        assert!(e.to_string().contains("too large"), "{e}");
+        // a 2 MiB GitHub answer fails that finding only
+        let url = start_big_app(false, true).await;
+        let r = propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap();
+        assert_eq!((r.opened.len(), r.failed), (0, 1));
+    }
+
+    // ── review hardening ────────────────────────────────────────────────────
+
+    #[derive(Clone, Default)]
+    struct LogBuf(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+        type Writer = LogBuf;
+        fn make_writer(&'a self) -> LogBuf {
+            self.clone()
+        }
+    }
+    /// Capture tracing output on this thread (tokio tests run single-threaded).
+    fn capture_logs() -> (LogBuf, tracing::subscriber::DefaultGuard) {
+        let buf = LogBuf::default();
+        let sub = tracing_subscriber::fmt().with_writer(buf.clone()).with_ansi(false).finish();
+        (buf.clone(), tracing::subscriber::set_default(sub))
+    }
+    fn logs(buf: &LogBuf) -> String {
+        String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
+    }
+
+    #[test]
+    fn config_validation_urls_and_numbers() {
+        let cfg = |f: &dyn Fn(&mut PrSettings)| {
+            let mut s = PrSettings {
+                mode: Some("open".into()),
+                repo: Some("o/r".into()),
+                gardian_url: Some("http://gardian.svc:7400".into()),
+                token_file: Some("/t".into()),
+                ..Default::default()
+            };
+            f(&mut s);
+            PrConfig::from_settings(&s)
+        };
+        assert!(cfg(&|_| {}).is_ok());
+        // GitHub API: https only (http just for loopback), no userinfo/query, real scheme
+        assert!(cfg(&|s| s.github_api = Some("https://api.example.com".into())).is_ok());
+        assert!(cfg(&|s| s.github_api = Some("http://127.0.0.1:9999".into())).is_ok());
+        assert!(cfg(&|s| s.github_api = Some("http://localhost:9999".into())).is_ok());
+        for bad in ["http://api.example.com", "ftp://api.example.com", "https://u:p@api.example.com",
+                    "https://u@api.example.com", "https://api.example.com/?x=1", "https://", "api.example.com", "not a url"] {
+            assert!(cfg(&|s| s.github_api = Some(bad.into())).is_err(), "github_api {bad:?}");
+        }
+        // Gardian: http allowed in-cluster, but no userinfo and a real scheme
+        assert!(cfg(&|s| s.gardian_url = Some("https://gardian.example.com".into())).is_ok());
+        for bad in ["ftp://g", "http://u:p@g:7400", "http://u@g:7400", "gardian:7400", "http://g:7400/?a=b"] {
+            assert!(cfg(&|s| s.gardian_url = Some(bad.into())).is_err(), "gardian_url {bad:?}");
+        }
+        // base branch values
+        assert!(cfg(&|s| s.base = Some("feat/ok-1".into())).is_ok());
+        for bad in ["-x", "a//b", "..", "a/../b", "has space", "x;y", "/lead", "trail/"] {
+            assert!(cfg(&|s| s.base = Some(bad.into())).is_err(), "base {bad:?}");
+        }
+        // capability charset
+        assert!(cfg(&|s| s.capability = Some("farga_docs_pr".into())).is_ok());
+        for bad in ["bad cap", "a/b", "x;y", "a\nb"] {
+            assert!(cfg(&|s| s.capability = Some(bad.into())).is_err(), "capability {bad:?}");
+        }
+        // numbers
+        assert_eq!(cfg(&|s| s.max_prs = Some("5".into())).unwrap().max_prs, 5);
+        for bad in ["abc", "0", "-1", "1.5"] {
+            assert!(cfg(&|s| s.max_prs = Some(bad.into())).is_err(), "max_prs {bad:?}");
+            assert!(cfg(&|s| s.max_open_prs = Some(bad.into())).is_err(), "max_open_prs {bad:?}");
+        }
+        assert_eq!(cfg(&|s| s.max_open_prs = Some("2".into())).unwrap().max_open_prs, 2);
+        assert_eq!(cfg(&|_| {}).unwrap().max_open_prs, DEFAULT_MAX_OPEN_PRS);
+        // public-repo override: only explicit true/1
+        assert!(!cfg(&|_| {}).unwrap().allow_public_repo);
+        assert!(!cfg(&|s| s.allow_public_repo = Some("yes".into())).unwrap().allow_public_repo);
+        assert!(cfg(&|s| s.allow_public_repo = Some("TRUE".into())).unwrap().allow_public_repo);
+        assert!(cfg(&|s| s.allow_public_repo = Some("1".into())).unwrap().allow_public_repo);
+    }
+
+    #[test]
+    fn settings_use_the_documented_variable_names_and_a_typo_stays_off() {
+        let map: std::collections::HashMap<&str, &str> = [
+            ("OPTIMIZER_PR_MODE", "open"),
+            ("OPTIMIZER_REPO", "o/r"),
+            ("OPTIMIZER_BASE_BRANCH", "dev"),
+            ("OPTIMIZER_MAX_PRS_PER_SWEEP", "2"),
+            ("GARDIAN_URL", "http://g:7400"),
+            ("FARGA_GARDIAN_TOKEN_FILE", "/run/t"),
+            ("OPTIMIZER_GARDIAN_CAPABILITY", "cap_x"),
+            ("OPTIMIZER_GITHUB_API_URL", "https://ghe.example.com/"),
+            ("OPTIMIZER_MAX_OPEN_PRS", "7"),
+            ("OPTIMIZER_ALLOW_PUBLIC_REPO", "true"),
+        ]
+        .into();
+        let lookup = |m: &std::collections::HashMap<&str, &str>| {
+            let m = m.clone();
+            PrSettings::from_lookup(move |n| m.get(n).map(|v| v.to_string()))
+        };
+        let c = PrConfig::from_settings(&lookup(&map)).unwrap();
+        assert_eq!(c.mode, PrMode::Open);
+        assert_eq!((c.repo.as_str(), c.base.as_str(), c.max_prs, c.max_open_prs), ("o/r", "dev", 2, 7));
+        assert_eq!((c.gardian_url.as_str(), c.token_file.as_str(), c.capability.as_str()), ("http://g:7400", "/run/t", "cap_x"));
+        assert_eq!(c.github_api, "https://ghe.example.com");
+        assert!(c.allow_public_repo);
+        // a typo in the mode variable name must leave the feature OFF, not partially on
+        for typo in ["OPTIMIZER_PR_MOD", "OPTIMIZER_PRMODE", "optimizer_pr_mode"] {
+            let mut m = map.clone();
+            m.remove("OPTIMIZER_PR_MODE");
+            m.insert(typo, "open");
+            assert_eq!(PrConfig::from_settings(&lookup(&m)).unwrap().mode, PrMode::Off, "{typo}");
+        }
+        // unset everything: off
+        assert_eq!(PrConfig::from_settings(&PrSettings::from_lookup(|_| None)).unwrap().mode, PrMode::Off);
+    }
+
+    #[test]
+    fn sanitiser_strips_invisible_and_bidi_characters_and_www_links() {
+        let hidden = "a\u{202E}b\u{2066}c\u{2069}d\u{200B}e\u{FEFF}f\u{E0041}g\u{00AD}h";
+        assert_eq!(sanitize_summary(hidden), "abcdefgh");
+        // zero-width splitting cannot be used to smuggle an autolink past the www. check
+        for evil in ["see www.evil.example now", "see WWW.EVIL.example now", "see WwW.evil.example", "w\u{200B}ww.evil.example"] {
+            let out = sanitize_summary(evil);
+            assert!(!out.to_ascii_lowercase().contains("www."), "{evil:?} -> {out:?}");
+            assert!(out.to_ascii_lowercase().contains("www ."), "{out:?}");
+        }
+        assert!(!sanitize_summary("mail @bob or ftp://x").contains(['@']));
+        assert!(!sanitize_summary("ftp://x").contains("://"));
+        // ordinary text and non-ASCII letters are kept
+        assert_eq!(sanitize_summary("café résumé 日本語 (ok) - v1.2"), "café résumé 日本語 (ok) - v1.2");
+    }
+
+    #[tokio::test]
+    async fn gardian_error_statuses_and_garbage_fail_closed_without_github_calls() {
+        let pool = pool().await;
+        let ids = seed(&pool, 1).await;
+        let (url, mock) = start_mock(true).await;
+        let tf = token_file();
+        let f = [finding("pattern", &ids, "s")];
+        for st in [400u16, 403, 429, 500] {
+            script(&mock, vec![(AxStatus::from_u16(st).unwrap(), json!({"error": "secret-body-text"}))]);
+            let e = propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap_err();
+            let msg = e.to_string();
+            assert!(msg.contains(&st.to_string()) && !msg.contains("secret-body-text"), "{st}: {msg}");
+        }
+        // degraded, even if a token is present in the body: never used, never echoed
+        script(&mock, vec![(AxStatus::OK, json!({"status":"degraded","credentials":{"github_token":"ghs_leak"},"motd":"degraded capabilities: x (scope exceeded)"}))]);
+        let e = propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap_err();
+        assert!(e.to_string().contains("did not resolve") && !e.to_string().contains("ghs_leak"));
+        // resolved but no github_token
+        script(&mock, vec![(AxStatus::OK, json!({"status":"resolved","credentials":{}}))]);
+        assert!(propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap_err().to_string().contains("no credentials.github_token"));
+        assert!(gh_calls(&mock).is_empty());
+        // a 200 that is not JSON at all
+        let app = axum::Router::new().route("/credentials/resolve", axum::routing::post(|| async { "<html>not json</html>" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let e = propose_prs(&pool, &open_cfg(&format!("http://{addr}"), &tf, 3), &f).await.unwrap_err();
+        assert!(e.to_string().contains("unreadable"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn expiry_margin_and_unparseable_expiry() {
+        let pool = pool().await;
+        let tf = token_file();
+        let case = |exp: Value| {
+            let pool = pool.clone();
+            let tf = &tf;
+            async move {
+                let ids = seed(&pool, 1).await;
+                let (url, mock) = start_mock(true).await;
+                let mut resp = json!({"status":"resolved","credentials":{"github_token":"ghs_t"}});
+                if !exp.is_null() {
+                    resp["expires_at"] = exp;
+                }
+                script(&mock, vec![(AxStatus::OK, resp)]);
+                propose_prs(&pool, &open_cfg(&url, tf, 3), &[finding("pattern", &ids, "s")]).await
+            }
+        };
+        let now = chrono::Utc::now();
+        let at = |secs: i64| json!((now + chrono::Duration::seconds(secs)).to_rfc3339());
+        // inside the 30 s safety margin (and already past): refused
+        for secs in [-3600, -1, 10, 25] {
+            let e = case(at(secs)).await.unwrap_err();
+            assert!(e.to_string().contains("expired"), "{secs}s: {e}");
+        }
+        // comfortably valid, absent, or unparseable (additive field): accepted
+        for exp in [at(120), at(3600), Value::Null, json!("tomorrow-ish"), json!(12345)] {
+            assert_eq!(case(exp.clone()).await.unwrap().opened.len(), 1, "{exp}");
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_token_file_is_reread_for_every_pr() {
+        let pool = pool().await;
+        let ids = seed(&pool, 2).await;
+        let (url, mock) = start_mock(true).await;
+        let tf = token_file();
+        mock.lock().unwrap().rotate_file = Some(tf.path().to_path_buf());
+        let fs = [finding("pattern", &ids[..1], "a"), finding("conflict", &ids[1..], "b")];
+        assert_eq!(propose_prs(&pool, &open_cfg(&url, &tf, 3), &fs).await.unwrap().opened.len(), 2);
+        let g = gardian_calls(&mock);
+        assert_eq!(g[0]["agent_token"], "agent-secret-token");
+        assert_eq!(g[1]["agent_token"], "agent-token-1", "the file rotated after resolve 1 must be re-read for PR 2");
+    }
+
+    #[tokio::test]
+    async fn commit_message_title_and_body_are_constants_and_only_the_file_carries_the_summary() {
+        let pool = pool().await;
+        let ids = seed(&pool, 1).await;
+        let (url, mock) = start_mock(true).await;
+        let tf = token_file();
+        let f = finding("pattern", &ids, "ZZMARKERZZ unique finding text");
+        let prop = build_proposals(&pool, std::slice::from_ref(&f)).await.remove(0);
+        assert_eq!(propose_prs(&pool, &open_cfg(&url, &tf, 3), &[f]).await.unwrap().opened.len(), 1);
+        let m = mock.lock().unwrap();
+        let put = m.calls.iter().find(|c| c.0 == "PUT").unwrap();
+        let pr = m.calls.iter().find(|c| c.0 == "POST" && c.1 == "/repos/o/r/pulls").unwrap();
+        let want_title = format!("optimizer: pattern proposal {}", prop.short_hash);
+        assert_eq!(put.3["message"], want_title.as_str());
+        assert_eq!(pr.3["title"], want_title.as_str());
+        assert_eq!(pr.3["body"], PR_BODY);
+        // the summary appears in the committed FILE only: nowhere else in any request
+        let text = String::from_utf8(b64_decode(put.3["content"].as_str().unwrap())).unwrap();
+        assert!(text.contains("ZZMARKERZZ"));
+        for c in m.calls.iter().filter(|c| c.1.starts_with("/repos/")) {
+            let mut b = c.3.clone();
+            if c.0 == "PUT" {
+                b["content"] = Value::Null;
+            }
+            assert!(!b.to_string().contains("ZZMARKERZZ") && !c.1.contains("ZZMARKERZZ"), "{} {}", c.0, c.1);
+        }
+    }
+
+    #[tokio::test]
+    async fn failing_cleanup_is_logged_and_the_orphan_branch_is_resumed_next_sweep() {
+        let pool = pool().await;
+        let ids = seed(&pool, 1).await;
+        let (url, mock) = start_mock(true).await;
+        let tf = token_file();
+        let f = [finding("pattern", &ids, "s")];
+        {
+            let mut m = mock.lock().unwrap();
+            m.put_status = Some(AxStatus::CONFLICT);
+            m.delete_status = Some(AxStatus::INTERNAL_SERVER_ERROR);
+        }
+        let (buf, guard) = capture_logs();
+        let r = propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap();
+        drop(guard);
+        assert_eq!((r.opened.len(), r.failed), (0, 1));
+        let out = logs(&buf);
+        assert!(out.contains("cleanup of branch") && out.contains("500"), "cleanup failure must be warned: {out}");
+        assert_eq!(mock.lock().unwrap().branches.len(), 1, "orphan branch left behind");
+        // next sweep: GitHub is healthy again; the orphan (no PR, no file) is resumed, not skipped
+        {
+            let mut m = mock.lock().unwrap();
+            m.put_status = None;
+            m.delete_status = None;
+        }
+        let (buf, guard) = capture_logs();
+        let r = propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap();
+        drop(guard);
+        assert_eq!((r.opened.len(), r.skipped, r.failed), (1, 0, 0));
+        assert!(logs(&buf).contains("resuming"));
+        let m = mock.lock().unwrap();
+        assert_eq!(m.calls.iter().filter(|c| c.0 == "POST" && c.1 == "/repos/o/r/git/refs").count(), 1, "branch not recreated");
+        assert_eq!(m.calls.iter().filter(|c| c.0 == "PUT").count(), 2, "file added on the resumed branch");
+        assert_eq!(m.prs, 1);
+    }
+
+    #[tokio::test]
+    async fn resume_with_the_file_already_on_the_branch_only_opens_the_pr() {
+        let pool = pool().await;
+        let ids = seed(&pool, 1).await;
+        let (url, mock) = start_mock(true).await;
+        let tf = token_file();
+        let f = [finding("pattern", &ids, "s")];
+        let prop = build_proposals(&pool, &f).await.remove(0);
+        {
+            let mut m = mock.lock().unwrap();
+            m.branches.insert(prop.branch.clone());
+            m.branch_files.insert((prop.branch.clone(), prop.path.clone()));
+        }
+        let r = propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap();
+        assert_eq!(r.opened.len(), 1);
+        {
+            let m = mock.lock().unwrap();
+            assert!(m.calls.iter().all(|c| c.0 != "PUT" && !(c.0 == "POST" && c.1 == "/repos/o/r/git/refs")));
+        }
+        // a branch that already has a PR (any state, e.g. merged or closed) is skipped, not reopened
+        {
+            let mut m = mock.lock().unwrap();
+            m.pulls.clear();
+            m.pulls.push((prop.branch.clone(), false));
+        }
+        let r = propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap();
+        assert_eq!((r.opened.len(), r.skipped), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn public_repository_is_refused_unless_explicitly_allowed() {
+        let pool = pool().await;
+        let ids = seed(&pool, 1).await;
+        let (url, mock) = start_mock(true).await;
+        mock.lock().unwrap().repo_public = true;
+        let tf = token_file();
+        let f = [finding("pattern", &ids, "s")];
+        let e = propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap_err();
+        assert!(e.to_string().contains("not private") && e.to_string().contains("OPTIMIZER_ALLOW_PUBLIC_REPO"), "{e}");
+        assert!(mock.lock().unwrap().calls.iter().all(|c| c.0 == "GET" || c.1 == "/credentials/resolve"), "nothing written");
+        assert_eq!(mock.lock().unwrap().prs, 0);
+        let mut cfg = open_cfg(&url, &tf, 3);
+        cfg.allow_public_repo = true;
+        assert_eq!(propose_prs(&pool, &cfg, &f).await.unwrap().opened.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn open_pr_cap_counts_only_open_optimizer_prs() {
+        let pool = pool().await;
+        let ids = seed(&pool, 3).await;
+        let fs: Vec<SweepFinding> = ids.iter().map(|i| finding("pattern", std::slice::from_ref(i), "s")).collect();
+        let tf = token_file();
+        // 2 open optimizer PRs + a closed one + a non-optimizer open one: cap 3 leaves room for 1
+        let (url, mock) = start_mock(true).await;
+        {
+            let mut m = mock.lock().unwrap();
+            m.pulls = vec![
+                ("optimizer/a-1".into(), true),
+                ("optimizer/b-2".into(), true),
+                ("optimizer/c-3".into(), false),
+                ("feature/unrelated".into(), true),
+            ];
+        }
+        let r = propose_prs(&pool, &open_cfg(&url, &tf, 3), &fs).await.unwrap();
+        assert_eq!(r.opened.len(), 1, "only one slot left under OPTIMIZER_MAX_OPEN_PRS");
+        // now 3 optimizer PRs are open: nothing more, and no branch is even created
+        let r = propose_prs(&pool, &open_cfg(&url, &tf, 3), &fs).await.unwrap();
+        assert_eq!(r.opened.len(), 0);
+        assert_eq!(mock.lock().unwrap().prs, 1);
+        // a lower configured cap is honoured
+        let (url2, mock2) = start_mock(true).await;
+        let mut cfg = open_cfg(&url2, &tf, 3);
+        cfg.max_open_prs = 2;
+        mock2.lock().unwrap().pulls = vec![("optimizer/a-1".into(), true)];
+        assert_eq!(propose_prs(&pool, &cfg, &fs).await.unwrap().opened.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn github_403_and_429_stop_the_pr_phase() {
+        let pool = pool().await;
+        let ids = seed(&pool, 3).await;
+        let fs: Vec<SweepFinding> = ids.iter().map(|i| finding("pattern", std::slice::from_ref(i), "s")).collect();
+        let tf = token_file();
+        for st in [AxStatus::TOO_MANY_REQUESTS, AxStatus::FORBIDDEN] {
+            let (url, mock) = start_mock(true).await;
+            mock.lock().unwrap().contents_status = Some(st);
+            let (buf, guard) = capture_logs();
+            let r = propose_prs(&pool, &open_cfg(&url, &tf, 3), &fs).await.unwrap();
+            drop(guard);
+            assert!(r.throttled, "{st}");
+            assert_eq!((r.opened.len(), r.failed), (0, 0));
+            assert_eq!(mock.lock().unwrap().resolves, 1, "{st}: the loop must stop, not retry the next findings");
+            assert!(logs(&buf).contains("backing off"));
+        }
     }
 
     #[test]
