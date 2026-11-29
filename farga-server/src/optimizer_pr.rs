@@ -186,14 +186,21 @@ impl PrConfig {
             return Ok(cfg);
         }
 
-        let repo = nonempty(&s.repo).ok_or_else(|| anyhow!("OPTIMIZER_REPO (owner/name) is required"))?;
-        let (owner, name) = repo
-            .split_once('/')
-            .ok_or_else(|| anyhow!("OPTIMIZER_REPO must look like owner/name"))?;
-        if !name_ok(owner) || !name_ok(name) {
-            bail!("OPTIMIZER_REPO must look like owner/name (letters, digits, . _ -)");
+        // The repository is only contacted in `open` mode, so only `open` requires it. In
+        // `dry-run` nothing leaves the process; a value that is set is still validated.
+        match nonempty(&s.repo) {
+            None if mode == PrMode::Open => bail!("OPTIMIZER_REPO (owner/name) is required"),
+            None => {}
+            Some(repo) => {
+                let (owner, name) = repo
+                    .split_once('/')
+                    .ok_or_else(|| anyhow!("OPTIMIZER_REPO must look like owner/name"))?;
+                if !name_ok(owner) || !name_ok(name) {
+                    bail!("OPTIMIZER_REPO must look like owner/name (letters, digits, . _ -)");
+                }
+                cfg.repo = repo.to_string();
+            }
         }
-        cfg.repo = repo.to_string();
 
         if let Some(b) = nonempty(&s.base) {
             let ok = b.split('/').all(name_ok) && !b.starts_with('-');
@@ -1612,6 +1619,25 @@ mod tests {
         let mut b = s("open", "o/r");
         b.base = Some("main; evil".into());
         assert!(PrConfig::from_settings(&b).is_err());
+    }
+
+    #[test]
+    fn repo_is_required_only_for_open_and_still_validated_when_given() {
+        let s = |mode: &str, repo: Option<&str>| PrSettings {
+            mode: Some(mode.into()),
+            repo: repo.map(Into::into),
+            gardian_url: Some("http://g:7400".into()),
+            token_file: Some("/t".into()),
+            ..Default::default()
+        };
+        let d = PrConfig::from_settings(&s("dry-run", None)).unwrap();
+        assert_eq!((d.mode, d.repo.as_str()), (PrMode::DryRun, ""));
+        assert!(PrConfig::from_settings(&s("dry-run", Some(""))).is_ok());
+        assert!(PrConfig::from_settings(&s("dry-run", Some("not a repo"))).is_err());
+        assert_eq!(PrConfig::from_settings(&s("dry-run", Some("o/r"))).unwrap().repo, "o/r");
+        assert!(PrConfig::from_settings(&s("open", None)).is_err());
+        assert!(PrConfig::from_settings(&s("open", Some(""))).is_err());
+        assert!(PrConfig::from_settings(&s("off", None)).is_ok());
     }
 
     #[test]
