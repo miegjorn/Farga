@@ -350,7 +350,8 @@ async fn auth_status_callers_are_bounded_and_sanitised_and_never_leak_tokens() {
     }
     let st = get_json(&app, "/auth/status").await;
     let list = st["would_reject_sources"].as_array().unwrap();
-    assert!(list.len() <= 33, "len {}", list.len());
+    assert!(list.len() <= 32, "len {}", list.len());
+    assert_eq!(st["evicted_total"], 100 - 32);
     assert!(list.iter().all(|e| e["user_agent"].as_str().unwrap().chars().count() <= 64));
     let s = st.to_string();
     assert!(!s.contains("wrong-secret-abc") && !s.contains(TOKEN));
@@ -363,4 +364,59 @@ async fn enforce_mode_status_has_no_sources() {
     assert_eq!(status(&app, r).await, StatusCode::UNAUTHORIZED);
     let st = get_json(&app, "/auth/status").await;
     assert_eq!(st["would_reject_sources"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn x_forwarded_for_is_ignored_peer_is_the_socket_ip() {
+    let app = app(AuthConfig::Off).await;
+    let mut r = from_peer(req("POST", "/signals", SIGNAL, None), "10.0.0.7", None, None);
+    r.headers_mut().insert("x-forwarded-for", "6.6.6.6".parse().unwrap());
+    r.headers_mut().insert("forwarded", "for=7.7.7.7".parse().unwrap());
+    r.headers_mut().insert("x-real-ip", "8.8.8.8".parse().unwrap());
+    assert_eq!(status(&app, r).await, StatusCode::CREATED);
+    let st = get_json(&app, "/auth/status").await;
+    let list = st["would_reject_sources"].as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["peer_ip"], "10.0.0.7");
+    let s = st.to_string();
+    assert!(!s.contains("6.6.6.6") && !s.contains("7.7.7.7") && !s.contains("8.8.8.8"));
+}
+
+#[tokio::test]
+async fn missing_connect_info_reports_unknown_peer() {
+    let app = app(AuthConfig::Off).await;
+    // no ConnectInfo extension (oneshot has no socket)
+    assert_eq!(status(&app, req("POST", "/signals", SIGNAL, None)).await, StatusCode::CREATED);
+    let st = get_json(&app, "/auth/status").await;
+    assert_eq!(st["would_reject_sources"][0]["peer_ip"], "unknown");
+}
+
+#[tokio::test]
+async fn source_header_is_capped_at_48_chars_and_labels_are_allowlisted() {
+    let app = app(AuthConfig::Off).await;
+    let src = format!("{}<b>\"x\"", "s".repeat(200));
+    let r = from_peer(req("POST", "/signals", SIGNAL, None), "10.0.0.7", Some("evil<script>alert(1)</script>/1.0"), Some(&src));
+    assert_eq!(status(&app, r).await, StatusCode::CREATED);
+    let st = get_json(&app, "/auth/status").await;
+    let e = &st["would_reject_sources"][0];
+    assert_eq!(e["source"].as_str().unwrap().chars().count(), 48);
+    let ua = e["user_agent"].as_str().unwrap();
+    assert_eq!(ua, "evil?script?alert(1)?/script?/1.0");
+    let all = st.to_string();
+    assert!(!all.contains('<') && !all.contains('>'));
+}
+
+#[tokio::test]
+async fn secrets_in_query_string_or_body_never_reach_auth_status() {
+    let app = app(AuthConfig::Off).await;
+    let body = r#"{"project":"p","signals":[{"project":"p","content":"BODYSECRET-123","source":"s"}]}"#;
+    let r = from_peer(req("POST", "/signals?api_key=QUERYSECRET-456", body, None), "10.0.0.7", None, None);
+    assert_eq!(status(&app, r).await, StatusCode::CREATED);
+    let r = from_peer(req("POST", "/mcp", &call("write_signal").replace("write_signal", "write_signal\",\"x\":\"MCPSECRET-789"), None), "10.0.0.7", None, None);
+    let _ = status(&app, r).await;
+    let st = get_json(&app, "/auth/status").await;
+    let all = st.to_string();
+    assert!(!all.contains("QUERYSECRET") && !all.contains("BODYSECRET") && !all.contains("MCPSECRET"), "{all}");
+    let routes: Vec<&str> = st["would_reject_sources"].as_array().unwrap().iter().map(|e| e["route"].as_str().unwrap()).collect();
+    assert!(routes.contains(&"POST /signals") && routes.contains(&"POST /mcp"), "{routes:?}");
 }
