@@ -239,8 +239,9 @@ pub async fn run_sweep_loop(pool: SqlitePool) {
                 match crate::optimizer_pr::PrConfig::from_env() {
                     Ok(cfg) => match crate::optimizer_pr::propose_prs(&pool, &cfg, &findings).await {
                         Ok(r) if cfg.mode != crate::optimizer_pr::PrMode::Off => tracing::info!(
-                            "optimizer PRs: {} opened, {} skipped, {} planned, {} failed",
-                            r.opened.len(), r.skipped, r.planned, r.failed
+                            "optimizer PRs: {} opened, {} skipped, {} planned, {} failed{}",
+                            r.opened.len(), r.skipped, r.planned, r.failed,
+                            if r.throttled { " (stopped early: GitHub throttled)" } else { "" }
                         ),
                         Ok(_) => {}
                         Err(e) => tracing::error!("optimizer PR phase failed: {e}"),
