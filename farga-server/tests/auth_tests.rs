@@ -420,3 +420,76 @@ async fn secrets_in_query_string_or_body_never_reach_auth_status() {
     let routes: Vec<&str> = st["would_reject_sources"].as_array().unwrap().iter().map(|e| e["route"].as_str().unwrap()).collect();
     assert!(routes.contains(&"POST /signals") && routes.contains(&"POST /mcp"), "{routes:?}");
 }
+
+// ── enforce-mode 401 accounting + attribution (#37) ───────────────────────────
+
+#[tokio::test]
+async fn enforce_counts_and_attributes_401s() {
+    let app = app(AuthConfig::enforce(TOKEN)).await;
+    // 3 unsigned writes from peer A, 1 from peer B, 1 with a wrong token from B
+    for _ in 0..3 {
+        let r = from_peer(req("POST", "/signals", SIGNAL, None), "10.0.0.7", Some("svc/1.0"), Some("charradissa-dm"));
+        assert_eq!(status(&app, r).await, StatusCode::UNAUTHORIZED);
+    }
+    let r = from_peer(req("POST", "/signals", SIGNAL, None), "10.0.0.8", None, None);
+    assert_eq!(status(&app, r).await, StatusCode::UNAUTHORIZED);
+    let r = from_peer(req("POST", "/signals", SIGNAL, Some("Bearer wrong-secret-xyz")), "10.0.0.8", None, None);
+    assert_eq!(status(&app, r).await, StatusCode::UNAUTHORIZED);
+    // an unsigned MCP write tool call is rejected and counted under POST /mcp
+    let r = from_peer(req("POST", "/mcp", &call("write_signal"), None), "10.0.0.9", Some("agent/2"), None);
+    assert_eq!(status(&app, r).await, StatusCode::UNAUTHORIZED);
+    // never counted: valid token, reads, MCP read tool, MCP tools/list
+    let r = from_peer(req("POST", "/signals", SIGNAL, Some(ADMIN)), "10.0.0.1", None, None);
+    assert_eq!(status(&app, r).await, StatusCode::CREATED);
+    assert_eq!(status(&app, from_peer(req("GET", "/health", "", None), "10.0.0.1", None, None)).await, StatusCode::OK);
+    assert_ne!(status(&app, from_peer(req("POST", "/mcp", &call("list_projects"), None), "10.0.0.1", None, None)).await, StatusCode::UNAUTHORIZED);
+
+    let st = get_json(&app, "/auth/status").await;
+    assert_eq!(st["mode"], "enforce");
+    assert_eq!(st["check"], "token");
+    assert_eq!(st["rejected_total"], 6);
+    assert_eq!(st["rejected_by_route"]["POST /signals"], 5);
+    assert_eq!(st["rejected_by_route"]["POST /mcp"], 1);
+    // off-mode fields stay empty in enforce mode
+    assert_eq!(st["would_reject_total"], 0);
+    assert_eq!(st["would_reject_sources"].as_array().unwrap().len(), 0);
+
+    let list = st["rejected_sources"].as_array().unwrap();
+    let a = list.iter().find(|e| e["peer_ip"] == "10.0.0.7").unwrap();
+    assert_eq!((a["count"].as_u64(), a["route"].as_str(), a["user_agent"].as_str(), a["source"].as_str()),
+               (Some(3), Some("POST /signals"), Some("svc/1.0"), Some("charradissa-dm")));
+    // peer B: the unsigned and the wrong-token request share (route, peer, ua, source) => one entry
+    let b = list.iter().find(|e| e["peer_ip"] == "10.0.0.8").unwrap();
+    assert_eq!(b["count"], 2);
+    assert_eq!(list.iter().find(|e| e["peer_ip"] == "10.0.0.9").unwrap()["route"], "POST /mcp");
+    assert!(list.iter().all(|e| e["peer_ip"] != "10.0.0.1"));
+    // no token material anywhere, including the wrong token that was presented
+    let all = st.to_string();
+    assert!(!all.contains(TOKEN) && !all.contains("wrong-secret-xyz"), "{all}");
+}
+
+#[tokio::test]
+async fn enforce_rejection_tables_are_bounded() {
+    let app = app(AuthConfig::enforce(TOKEN)).await;
+    for i in 0..100 {
+        let ua = format!("agent-{i}");
+        let r = from_peer(req("POST", "/signals", SIGNAL, None), &format!("10.9.0.{i}"), Some(&ua), None);
+        assert_eq!(status(&app, r).await, StatusCode::UNAUTHORIZED);
+    }
+    let st = get_json(&app, "/auth/status").await;
+    assert_eq!(st["rejected_total"], 100);
+    assert_eq!(st["rejected_sources"].as_array().unwrap().len(), 32);
+    assert_eq!(st["rejected_evicted_total"], 100 - 32);
+    assert!(st["rejected_by_route"].as_object().unwrap().len() <= 65);
+}
+
+#[tokio::test]
+async fn off_mode_leaves_rejected_fields_empty() {
+    let app = app(AuthConfig::Off).await;
+    let r = from_peer(req("POST", "/signals", SIGNAL, None), "10.0.0.7", None, None);
+    assert_eq!(status(&app, r).await, StatusCode::CREATED);
+    let st = get_json(&app, "/auth/status").await;
+    assert_eq!(st["would_reject_total"], 1);
+    assert_eq!(st["rejected_total"], 0);
+    assert_eq!(st["rejected_sources"].as_array().unwrap().len(), 0);
+}
