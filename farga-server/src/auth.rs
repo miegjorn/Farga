@@ -9,18 +9,19 @@
 
 use axum::{
     body::{to_bytes, Body},
-    extract::{MatchedPath, Request, State},
+    extract::{ConnectInfo, MatchedPath, Request, State},
     http::{header, Method, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
 };
 use std::{
     collections::HashMap,
+    net::SocketAddr,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use subtle::ConstantTimeEq;
 
@@ -216,6 +217,13 @@ fn unauthorized() -> Response {
 /// Max distinct `METHOD route` keys tracked; further ones share the `other` bucket.
 pub const MAX_TRACKED_ROUTES: usize = 64;
 const MAX_KEY_LEN: usize = 96;
+/// Max distinct (route, peer, user-agent, source) callers tracked. When full, the entry with
+/// the oldest `last_seen` is evicted (counted in `evicted_total`) so recent callers always show.
+pub const MAX_TRACKED_CALLERS: usize = 32;
+const MAX_UA_LEN: usize = 64;
+const MAX_SOURCE_LEN: usize = 48;
+/// Optional header a well-behaved client can set to name itself.
+const SOURCE_HEADER: &str = "x-farga-source";
 /// Minimum gap between would-reject log lines for the same key.
 const LOG_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -226,14 +234,74 @@ pub struct AuthStats {
     would_reject_total: AtomicU64,
     mcp_uninspected_total: AtomicU64,
     routes: Mutex<HashMap<String, (u64, Option<Instant>)>>,
+    callers: Mutex<HashMap<CallerKey, (u64, SystemTime)>>,
+    evicted_total: AtomicU64,
+}
+
+/// Who sent a would-reject request. Never contains any token or request body.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Caller {
+    /// Peer IP (no port: ports are ephemeral). `unknown` without connect info.
+    pub peer: String,
+    /// Sanitised, truncated `User-Agent` (empty if absent).
+    pub user_agent: String,
+    /// Sanitised, truncated `X-Farga-Source` (empty if absent).
+    pub source: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CallerKey {
+    route: String,
+    caller: Caller,
+}
+
+/// Characters allowed in client-asserted labels. Deliberately excludes markup and quoting
+/// characters (`<>"'\` etc.): these values are untrusted and served unauthenticated.
+fn label_char_ok(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | ':' | '+' | '(' | ')' | '-' | ' ')
+}
+
+/// Allowlist `[A-Za-z0-9._/:+() -]` (anything else becomes `?`), trim, truncate to `max` chars.
+fn sanitize(s: &str, max: usize) -> String {
+    s.chars()
+        .map(|c| if label_char_ok(c) { c } else { '?' })
+        .take(max)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+impl Caller {
+    fn from_request(req: &Request) -> Self {
+        let hdr = |name: &str, max| {
+            req.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(|v| sanitize(v, max))
+                .unwrap_or_default()
+        };
+        Caller {
+            peer: req
+                .extensions()
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|c| c.0.ip().to_string())
+                .unwrap_or_else(|| "unknown".to_string()),
+            user_agent: hdr("user-agent", MAX_UA_LEN),
+            source: hdr(SOURCE_HEADER, MAX_SOURCE_LEN),
+        }
+    }
 }
 
 impl AuthStats {
     /// Record one would-reject request. Returns the key to log (method + route only) if this
     /// key has not been logged within [`LOG_INTERVAL`].
     pub fn record_at(&self, method: &str, route: &str, now: Instant) -> Option<String> {
+        let key: String = format!("{method} {route}").chars().take(MAX_KEY_LEN).collect();
+        self.record_key_at(key, now)
+    }
+
+    fn record_key_at(&self, mut key: String, now: Instant) -> Option<String> {
         self.would_reject_total.fetch_add(1, Ordering::Relaxed);
-        let mut key: String = format!("{method} {route}").chars().take(MAX_KEY_LEN).collect();
         let mut m = self.routes.lock().unwrap_or_else(|e| e.into_inner());
         if !m.contains_key(&key) && m.len() >= MAX_TRACKED_ROUTES {
             key = "other".to_string();
@@ -249,9 +317,35 @@ impl AuthStats {
         }
     }
 
-    fn record(&self, method: &str, route: &str) {
-        if let Some(key) = self.record_at(method, route, Instant::now()) {
-            tracing::warn!("auth off: request would be rejected in enforce mode: {}", key);
+    /// Count one would-reject request from `caller`. Bounded: when the table is full an
+    /// existing key still increments; a new key evicts the entry with the oldest `last_seen`.
+    pub fn record_caller(&self, route_key: &str, caller: &Caller) {
+        self.record_caller_at(route_key, caller, SystemTime::now());
+    }
+
+    pub fn record_caller_at(&self, route_key: &str, caller: &Caller, now: SystemTime) {
+        let key = CallerKey { route: route_key.to_string(), caller: caller.clone() };
+        let mut m = self.callers.lock().unwrap_or_else(|e| e.into_inner());
+        if !m.contains_key(&key) && m.len() >= MAX_TRACKED_CALLERS {
+            let oldest = m.iter().min_by_key(|(_, v)| v.1).map(|(k, _)| k.clone());
+            if let Some(k) = oldest {
+                m.remove(&k);
+                self.evicted_total.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let e = m.entry(key).or_insert((0, now));
+        e.0 += 1;
+        e.1 = now;
+    }
+
+    fn record(&self, method: &str, route: &str, caller: &Caller) {
+        let route_key: String = format!("{method} {route}").chars().take(MAX_KEY_LEN).collect();
+        self.record_caller(&route_key, caller);
+        if let Some(key) = self.record_key_at(route_key, Instant::now()) {
+            tracing::warn!(
+                "auth off: request would be rejected in enforce mode: {} from {} (ua={:?} source={:?})",
+                key, caller.peer, caller.user_agent, caller.source
+            );
         }
     }
 
@@ -259,6 +353,21 @@ impl AuthStats {
         let m = self.routes.lock().unwrap_or_else(|e| e.into_inner());
         let by_route: serde_json::Map<String, serde_json::Value> =
             m.iter().map(|(k, v)| (k.clone(), serde_json::json!(v.0))).collect();
+        let mut callers: Vec<(String, Caller, u64, SystemTime)> = {
+            let c = self.callers.lock().unwrap_or_else(|e| e.into_inner());
+            c.iter().map(|(k, v)| (k.route.clone(), k.caller.clone(), v.0, v.1)).collect()
+        };
+        callers.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+        let would_reject_sources: Vec<serde_json::Value> = callers
+            .into_iter()
+            .map(|(route, c, count, last_seen)| {
+                serde_json::json!({
+                    "route": route, "peer_ip": c.peer, "user_agent": c.user_agent,
+                    "source": c.source, "count": count,
+                    "last_seen": chrono::DateTime::<chrono::Utc>::from(last_seen).to_rfc3339(),
+                })
+            })
+            .collect();
         serde_json::json!({
             "mode": cfg.mode_name(),
             // "token": validity checked against the configured token; "presence": only that a
@@ -268,6 +377,9 @@ impl AuthStats {
             "mcp_uninspected_total": self.mcp_uninspected_total.load(Ordering::Relaxed),
             "by_route": by_route,
             "max_tracked_routes": MAX_TRACKED_ROUTES,
+            "would_reject_sources": would_reject_sources,
+            "max_tracked_callers": MAX_TRACKED_CALLERS,
+            "evicted_total": self.evicted_total.load(Ordering::Relaxed),
         })
     }
 }
@@ -322,8 +434,9 @@ async fn observe(
     }
     let method = req.method().to_string();
     let route = route_of(&req);
+    let caller = Caller::from_request(&req);
     if req.uri().path() != "/mcp" {
-        stats.record(&method, &route);
+        stats.record(&method, &route, &caller);
         return next.run(req).await;
     }
     // /mcp: only write tool calls would be rejected. Inspect the body only when its declared
@@ -340,7 +453,7 @@ async fn observe(
                 return StatusCode::BAD_REQUEST.into_response();
             };
             if mcp_needs_auth(&bytes) {
-                stats.record(&method, &route);
+                stats.record(&method, &route, &caller);
             }
             next.run(Request::from_parts(parts, Body::from(bytes))).await
         }
@@ -519,6 +632,56 @@ mod tests {
         // very long keys are truncated
         st.record_at("POST", &"y".repeat(10_000), t0);
         assert!(st.routes.lock().unwrap().keys().all(|k| k.chars().count() <= MAX_KEY_LEN));
+    }
+
+    #[test]
+    fn sanitize_cleans_and_truncates() {
+        assert_eq!(sanitize("curl/8.0", 64), "curl/8.0");
+        assert_eq!(sanitize("a\nb\u{7f}c\u{e9}d", 64), "a?b?c?d");
+        // markup / quoting / injection-ish characters never survive
+        let dirty = sanitize("<script>\"x\"'y'\\`z`;&={}[]|$#@!%^*~", 64);
+        assert!(dirty.chars().all(|c| label_char_ok(c) || c == '?'), "{dirty}");
+        assert!(!dirty.contains(['<', '>', '"', '\'', '\\', '`', ';', '&', '=', '{', '}', '$', '%']));
+        assert!(dirty.starts_with("?script?"));
+        assert_eq!(sanitize("Mozilla/5.0 (X11; Linux) v1.2+3_a-b:c", 64), "Mozilla/5.0 (X11? Linux) v1.2+3_a-b:c");
+        assert_eq!(sanitize(&"x".repeat(500), 64).chars().count(), 64);
+        assert_eq!(sanitize("  padded  ", 64), "padded");
+    }
+
+    #[test]
+    fn caller_table_evicts_oldest_and_still_counts_existing() {
+        let st = AuthStats::default();
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let at = |n: u64| t0 + Duration::from_secs(n);
+        let c = |i: usize| Caller { peer: format!("10.0.0.{i}"), user_agent: "ua".into(), source: String::new() };
+        // fill the table: entry i last seen at t0+i
+        for i in 0..MAX_TRACKED_CALLERS {
+            st.record_caller_at("POST /signals", &c(i), at(i as u64));
+        }
+        assert_eq!(st.evicted_total.load(Ordering::Relaxed), 0);
+        // an existing key still increments when full (no eviction) and refreshes last_seen
+        st.record_caller_at("POST /signals", &c(0), at(100));
+        assert_eq!(st.evicted_total.load(Ordering::Relaxed), 0);
+        // a new key evicts the entry with the OLDEST last_seen: entry 1 (entry 0 was refreshed)
+        st.record_caller_at("POST /signals", &c(99), at(101));
+        assert_eq!(st.evicted_total.load(Ordering::Relaxed), 1);
+        let snap = st.snapshot(&AuthConfig::Off);
+        let list = snap["would_reject_sources"].as_array().unwrap();
+        assert_eq!(list.len(), MAX_TRACKED_CALLERS);
+        assert!(!list.iter().any(|e| e["peer_ip"] == "10.0.0.1"), "oldest entry must be evicted");
+        assert!(list.iter().any(|e| e["peer_ip"] == "10.0.0.99"));
+        assert_eq!(list.iter().find(|e| e["peer_ip"] == "10.0.0.0").unwrap()["count"], 2);
+        assert!(!list.iter().any(|e| e["peer_ip"] == "other"));
+        assert_eq!(snap["evicted_total"], 1);
+        // newest first
+        assert_eq!(list[0]["peer_ip"], "10.0.0.99");
+        // a flood never grows the table past the cap
+        for i in 0..1000 {
+            st.record_caller_at("POST /x", &c(1000 + i), at(200 + i as u64));
+        }
+        let snap = st.snapshot(&AuthConfig::Off);
+        assert_eq!(snap["would_reject_sources"].as_array().unwrap().len(), MAX_TRACKED_CALLERS);
+        assert_eq!(snap["evicted_total"], 1 + 1000);
     }
 
     #[test]

@@ -39,6 +39,7 @@ async fn main() -> anyhow::Result<()> {
     let app = routes::router_with_auth(state, auth);
     let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{}", port)).await?;
     tracing::info!("farga-server listening on :{}", port);
-    axum::serve(listener, app).await?;
+    // Connect info lets /auth/status attribute would-reject requests to a peer IP.
+    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await?;
     Ok(())
 }
