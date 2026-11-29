@@ -233,7 +233,22 @@ pub async fn run_sweep_loop(pool: SqlitePool) {
     loop {
         tick.tick().await;
         match run_scheduled_sweep(&pool).await {
-            Ok(findings) => tracing::info!("optimizer sweep: {} finding(s)", findings.len()),
+            Ok(findings) => {
+                tracing::info!("optimizer sweep: {} finding(s)", findings.len());
+                // PR creation is off unless OPTIMIZER_PR_MODE says otherwise; never fatal.
+                match crate::optimizer_pr::PrConfig::from_env() {
+                    Ok(cfg) => match crate::optimizer_pr::propose_prs(&pool, &cfg, &findings).await {
+                        Ok(r) if cfg.mode != crate::optimizer_pr::PrMode::Off => tracing::info!(
+                            "optimizer PRs: {} opened, {} skipped, {} planned, {} failed{}",
+                            r.opened.len(), r.skipped, r.planned, r.failed,
+                            if r.throttled { " (stopped early: GitHub throttled)" } else { "" }
+                        ),
+                        Ok(_) => {}
+                        Err(e) => tracing::error!("optimizer PR phase failed: {e}"),
+                    },
+                    Err(e) => tracing::error!("optimizer PR config invalid, no PRs this sweep: {e}"),
+                }
+            }
             Err(e) => tracing::error!("optimizer sweep failed: {e}"),
         }
     }
