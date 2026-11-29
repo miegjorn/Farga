@@ -139,7 +139,7 @@ fn in_cluster_host(h: &str) -> bool {
     let labels: Vec<&str> = h.split('.').collect();
     // every label non-empty and a plain DNS label: rejects `.svc`, `a..svc`, brackets, etc.
     let plain = labels.iter().all(|l| {
-        !l.is_empty() && !l.starts_with('-') && !l.ends_with('-') && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        !l.is_empty() && !l.starts_with('-') && !l.ends_with('-') && !l.starts_with("xn--") && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
     });
     plain && (labels.len() == 1 || (labels.len() >= 2 && labels.last() == Some(&"svc")) || h.ends_with(".cluster.local"))
 }
@@ -303,6 +303,7 @@ fn is_format_char(c: char) -> bool {
         | '\u{1D173}'..='\u{1D17A}' | '\u{E0000}'..='\u{E007F}'
         // variation selectors and the combining grapheme joiner: invisible modifiers
         | '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}' | '\u{034F}'
+        | '\u{2800}' | '\u{17B4}'..='\u{17B5}' | '\u{180B}'..='\u{180F}'
         // Hangul/Halfwidth filler characters: render as blanks
         | '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}')
 }
@@ -558,6 +559,32 @@ impl Gh<'_> {
 enum Outcome {
     Opened(String),
     Skipped,
+    /// We stopped because a branch moved underneath us (or a PR had to be closed); the reason
+    /// is logged and the finding is counted as failed.
+    Aborted(String),
+}
+
+/// A 40/64-hex git object id.
+fn is_sha(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64) && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// The single parent sha of a commit in a contents-API response, if it has exactly one.
+fn sole_parent(v: &Value) -> Option<&str> {
+    match v["commit"]["parents"].as_array().map(Vec::as_slice) {
+        Some([p]) => p["sha"].as_str(),
+        _ => None,
+    }
+}
+
+/// The `(date, summary)` a proposal file carries, taken from the file itself: the branch hash
+/// covers only category and node ids, so the LLM summary (and the date) legitimately differ
+/// between the run that wrote the file and a later one that resumes it.
+fn proposal_fields(content: &str) -> Option<(&str, &str)> {
+    let date = proposal_date(content)?;
+    let rest = content.split("**Finding:** ").nth(1)?;
+    let summary = rest.split("\n\n**Nodes:**").next()?;
+    Some((date, summary))
 }
 
 /// Decode standard base64 (padding and any whitespace/newlines ignored, as GitHub wraps its
@@ -612,20 +639,29 @@ async fn has_pull_request(gh: &Gh<'_>, cfg: &PrConfig, branch: &str) -> Result<b
 /// An existing branch with our name is only resumed if it is exactly what we would have made:
 /// at most one commit on top of `base_sha`, adding only our proposal file, with content equal
 /// to our own rendering. Anything else (extra commits, other files, workflow edits, changed
-/// content) is a foreign or tampered branch: `Err(reason)` and it is never touched.
+/// content, unrelated history) is a foreign or tampered branch: `Err(reason)` and it is never
+/// touched. Everything is evaluated at the PINNED commit `tip0` (never the branch name), so a
+/// same-named tag cannot be read and a moving branch cannot change what was verified.
 async fn verify_resume(
     gh: &Gh<'_>,
     base_sha: &str,
+    tip0: &str,
     p: &Proposal,
 ) -> Result<std::result::Result<bool, String>> {
-    let (st, v) = gh.call(Method::GET, &format!("compare/{base_sha}...{}", p.branch), None).await?;
+    let (st, v) = gh.call(Method::GET, &format!("compare/{base_sha}...{tip0}"), None).await?;
+    if st == StatusCode::NOT_FOUND || st == StatusCode::UNPROCESSABLE_ENTITY {
+        // e.g. no common ancestor (an unrelated or orphan history): foreign, not a retry loop
+        return Ok(Err(format!("cannot compare the branch with the base (status {st})")));
+    }
     if st != StatusCode::OK {
         bail!("comparing the branch with the base returned {st}");
     }
     let Some(ahead) = v["ahead_by"].as_u64() else {
         return Ok(Err("compare response has no ahead_by".into()));
     };
-    let files: &[Value] = v["files"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let Some(files) = v["files"].as_array().map(Vec::as_slice) else {
+        return Ok(Err("compare response has no files list".into()));
+    };
     match ahead {
         0 if files.is_empty() => return Ok(Ok(false)), // an empty branch: just add the file
         0 => return Ok(Err("branch has file changes but no commits ahead".into())),
@@ -638,8 +674,7 @@ async fn verify_resume(
     if f["filename"].as_str() != Some(p.path.as_str()) || f["status"].as_str() != Some("added") {
         return Ok(Err("branch changes something other than adding the proposal file".into()));
     }
-    // `refs/heads/` so a same-named tag can never be resolved instead of the branch
-    let (st, v) = gh.call(Method::GET, &format!("contents/{}?ref=refs/heads/{}", p.path, p.branch), None).await?;
+    let (st, v) = gh.call(Method::GET, &format!("contents/{}?ref={tip0}", p.path), None).await?;
     if st != StatusCode::OK {
         return Ok(Err(format!("cannot read the proposal file on the branch (status {st})")));
     }
@@ -647,12 +682,28 @@ async fn verify_resume(
     let Some(content) = content else {
         return Ok(Err("proposal file on the branch is unreadable".into()));
     };
-    let expected = proposal_date(&content).map(|d| render_proposal(p, d));
-    if expected.as_deref() == Some(content.as_str()) {
+    let Some((date, summary)) = proposal_fields(&content) else {
+        return Ok(Err("proposal file on the branch is not in the optimizer's format".into()));
+    };
+    // The summary may differ from today's finding, but it must be one WE could have written:
+    // already sanitised. Everything else (category, ids, wording, layout) is re-rendered from
+    // our own data, so any other byte in the file makes it foreign.
+    if sanitize_summary(summary) != summary {
+        return Ok(Err("summary in the proposal file on the branch is not sanitised".into()));
+    }
+    let mut ours = p.clone();
+    ours.summary = summary.to_string();
+    if render_proposal(&ours, date) == content {
         Ok(Ok(true))
     } else {
         Ok(Err("proposal file on the branch differs from what the optimizer would write".into()))
     }
+}
+
+/// What `step` achieved.
+enum Step {
+    Opened(String),
+    Aborted(String),
 }
 
 async fn open_one(gh: &Gh<'_>, cfg: &PrConfig, base_sha: &str, p: &Proposal) -> Result<Outcome> {
@@ -665,18 +716,24 @@ async fn open_one(gh: &Gh<'_>, cfg: &PrConfig, base_sha: &str, p: &Proposal) -> 
     }
     // Branch exists? Then it is either already proposed (a PR exists for it, in any state) or
     // an orphan from a failed run that we may resume, but only after verifying it is ours.
-    let (st, _) = gh.call(Method::GET, &format!("git/ref/heads/{}", p.branch), None).await?;
-    let resume = match st {
-        StatusCode::OK => true,
-        StatusCode::NOT_FOUND => false,
+    let (st, v) = gh.call(Method::GET, &format!("git/ref/heads/{}", p.branch), None).await?;
+    let tip0: Option<String> = match st {
+        StatusCode::OK => match v["object"]["sha"].as_str() {
+            Some(sha) if is_sha(sha) => Some(sha.to_string()),
+            _ => bail!("branch lookup returned no usable commit sha"),
+        },
+        StatusCode::NOT_FOUND => None,
         other => bail!("checking branch returned {other}"),
     };
+    // `parent`: the commit our file must land on top of; `expected_head`: the commit the PR
+    // head must be at when it is created (only known after our own commit, if any).
     let mut file_on_branch = false;
-    if resume {
+    let parent: String;
+    if let Some(tip0) = &tip0 {
         if has_pull_request(gh, cfg, &p.branch).await? {
             return Ok(Outcome::Skipped);
         }
-        match verify_resume(gh, base_sha, p).await? {
+        match verify_resume(gh, base_sha, tip0, p).await? {
             Ok(has_file) => {
                 file_on_branch = has_file;
                 tracing::warn!("optimizer PR: branch {} exists without a pull request; resuming", p.branch);
@@ -686,6 +743,7 @@ async fn open_one(gh: &Gh<'_>, cfg: &PrConfig, base_sha: &str, p: &Proposal) -> 
                 return Ok(Outcome::Skipped);
             }
         }
+        parent = tip0.clone();
     } else {
         let (st, _) = gh
             .call(Method::POST, "git/refs", Some(json!({ "ref": format!("refs/heads/{}", p.branch), "sha": base_sha })))
@@ -693,14 +751,17 @@ async fn open_one(gh: &Gh<'_>, cfg: &PrConfig, base_sha: &str, p: &Proposal) -> 
         if st != StatusCode::CREATED {
             bail!("creating branch returned {st}");
         }
+        parent = base_sha.to_string();
     }
-    let created_branch = !resume;
+    let created_branch = tip0.is_none();
 
     let date = chrono::Utc::now().format("%Y-%m-%d").to_string();
     let content = base64_encode(render_proposal(p, &date).as_bytes());
     let step = async {
+        // The commit the PR head must equal: ours if we write the file, else the verified tip.
+        let mut expected_head = parent.clone();
         if !file_on_branch {
-            let (st, _) = gh
+            let (st, v) = gh
                 .call(
                     Method::PUT,
                     &format!("contents/{}", p.path),
@@ -709,6 +770,18 @@ async fn open_one(gh: &Gh<'_>, cfg: &PrConfig, base_sha: &str, p: &Proposal) -> 
                 .await?;
             if st != StatusCode::CREATED && st != StatusCode::OK {
                 bail!("adding proposal file returned {st}");
+            }
+            // The contents API cannot take an expected parent, so check what it reports: if the
+            // branch moved after we verified it, our commit sits on someone else's work.
+            if sole_parent(&v) != Some(parent.as_str()) {
+                return Ok::<Step, anyhow::Error>(Step::Aborted(format!(
+                    "branch {} moved after verification (our commit is not on the verified parent); not opening a pull request",
+                    p.branch
+                )));
+            }
+            match v["commit"]["sha"].as_str() {
+                Some(sha) if is_sha(sha) => expected_head = sha.to_string(),
+                _ => bail!("contents API returned no commit sha"),
             }
         }
         let (st, v) = gh
@@ -727,17 +800,37 @@ async fn open_one(gh: &Gh<'_>, cfg: &PrConfig, base_sha: &str, p: &Proposal) -> 
         if st != StatusCode::CREATED {
             bail!("opening pull request returned {st}");
         }
-        Ok::<String, anyhow::Error>(v["html_url"].as_str().unwrap_or("").to_string())
+        // The head could have moved between our commit and the PR: it must be exactly the
+        // commit we verified or wrote, otherwise close the PR again (fail closed).
+        if v["head"]["sha"].as_str() != Some(expected_head.as_str()) {
+            let closed = match v["number"].as_u64() {
+                Some(n) => gh
+                    .call(Method::PATCH, &format!("pulls/{n}"), Some(json!({ "state": "closed" })))
+                    .await
+                    .map(|(st, _)| st == StatusCode::OK)
+                    .unwrap_or(false),
+                None => false,
+            };
+            return Ok(Step::Aborted(format!(
+                "pull request head for {} is not the verified commit; {}",
+                p.branch,
+                if closed { "closed it again" } else { "COULD NOT CLOSE IT: check the repository" }
+            )));
+        }
+        Ok(Step::Opened(v["html_url"].as_str().unwrap_or("").to_string()))
     };
     match step.await {
-        Ok(url) => Ok(Outcome::Opened(url)),
+        Ok(Step::Opened(url)) => Ok(Outcome::Opened(url)),
+        Ok(Step::Aborted(why)) => Ok(Outcome::Aborted(why)),
         Err(e) => {
             if !created_branch {
                 tracing::warn!("optimizer PR: resumed branch {} left in place after a failure", p.branch);
             } else if is_throttled(&e) {
                 tracing::warn!("optimizer PR: throttled, leaving branch {} for the next sweep", p.branch);
             } else {
-                cleanup_branch(gh, cfg, p).await;
+                // only a GitHub throttle comes back as an error: return it (instead of the
+                // original failure) so the sweep stops
+                cleanup_branch(gh, cfg, p).await?;
             }
             Err(e)
         }
@@ -746,16 +839,19 @@ async fn open_one(gh: &Gh<'_>, cfg: &PrConfig, base_sha: &str, p: &Proposal) -> 
 
 /// Delete a branch WE created after a failed step, unless a pull request exists for it (a
 /// create whose response was lost must not be destroyed). The delete result is checked.
-async fn cleanup_branch(gh: &Gh<'_>, cfg: &PrConfig, p: &Proposal) {
+/// Only a GitHub throttle is returned as an error, so the caller stops the sweep's PR phase;
+/// every other failure is logged and the branch is simply left in place.
+async fn cleanup_branch(gh: &Gh<'_>, cfg: &PrConfig, p: &Proposal) -> Result<()> {
     match has_pull_request(gh, cfg, &p.branch).await {
         Ok(false) => {}
         Ok(true) => {
             tracing::warn!("optimizer PR: a pull request exists for {}; leaving the branch in place", p.branch);
-            return;
+            return Ok(());
         }
+        Err(e) if is_throttled(&e) => return Err(e),
         Err(e) => {
             tracing::warn!("optimizer PR: cannot confirm that {} has no pull request ({e}); leaving the branch", p.branch);
-            return;
+            return Ok(());
         }
     }
     match gh.call(Method::DELETE, &format!("git/refs/heads/{}", p.branch), None).await {
@@ -768,8 +864,10 @@ async fn cleanup_branch(gh: &Gh<'_>, cfg: &PrConfig, p: &Proposal) {
             "optimizer PR: cleanup of branch {} returned {st}; it will be resumed next sweep (if it has no pull request)",
             p.branch
         ),
+        Err(ce) if is_throttled(&ce) => return Err(ce),
         Err(ce) => tracing::warn!("optimizer PR: cleanup of branch {} failed: {ce}", p.branch),
     }
+    Ok(())
 }
 
 const PULLS_PER_PAGE: usize = 20;
@@ -814,7 +912,7 @@ async fn preflight(gh: &Gh<'_>, cfg: &PrConfig) -> Result<usize> {
         }
     }
     bail!(
-        "more than {} open pull requests: cannot count the optimizer's, refusing to open more",
+        "at least {} open pull requests (more than we page through): cannot count the optimizer's, refusing to open more",
         PULLS_PER_PAGE * PULLS_MAX_PAGES
     )
 }
@@ -901,6 +999,10 @@ pub async fn propose_prs(pool: &SqlitePool, cfg: &PrConfig, findings: &[SweepFin
                 report.opened.push(url);
             }
             Ok(Outcome::Skipped) => report.skipped += 1,
+            Ok(Outcome::Aborted(why)) => {
+                tracing::warn!("optimizer PR for {} aborted: {why}", p.branch);
+                report.failed += 1;
+            }
             Err(e) if is_throttled(&e) => {
                 tracing::warn!("optimizer PR: {e}; stopping this sweep's PR phase");
                 report.throttled = true;
@@ -963,10 +1065,48 @@ mod tests {
         contents_status: Option<AxStatus>,
         /// A failing pulls POST still records the pull request (its response was "lost").
         pr_record_on_error: bool,
+        /// Current tip commit per branch (a branch without an entry has `fake_sha(branch)`).
+        tips: std::collections::HashMap<String, String>,
+        commits: usize,
+        compare_status: Option<AxStatus>,
+        /// Someone pushes to the branch right before our contents PUT / right before the PR POST.
+        tip_moves_before_put: bool,
+        tip_moves_before_pr: bool,
+        /// The pulls POST response carries no `head.sha`.
+        pr_omit_head_sha: bool,
+        /// The compare response has no `files` key at all.
+        compare_omit_files: bool,
+        /// Pull requests (by head branch) whose `head.repo` is null (a deleted fork).
+        null_repo_branches: HashSet<String>,
+        /// `head.repo.full_name` is reported with this casing instead of "o/r".
+        full_name_override: Option<String>,
+        pr_numbers: std::collections::HashMap<u64, String>,
+        closed_prs: Vec<u64>,
         /// Every `optimizer/*` branch lookup answers "exists" and has a pull request.
         branch_always_exists: bool,
         /// The repository is public (default: private).
         repo_public: bool,
+    }
+
+    /// A deterministic 40-hex "commit id" for a name.
+    fn fake_sha(s: &str) -> String {
+        format!("{:016x}{:016x}{:08x}", fnv1a64(s.as_bytes()), fnv1a64(format!("x{s}").as_bytes()), 0)
+    }
+
+    const MOCK_BASE_SHA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    impl Mock {
+        fn tip(&self, branch: &str) -> String {
+            self.tips.get(branch).cloned().unwrap_or_else(|| fake_sha(branch))
+        }
+        fn branch_for(&self, sha: &str) -> Option<String> {
+            self.branches
+                .iter()
+                .cloned()
+                .chain(self.compare.keys().cloned())
+                .chain(self.branch_files.keys().map(|(b, _)| b.clone()))
+                .find(|b| self.tip(b) == sha)
+        }
     }
 
     type Shared = Arc<Mutex<Mock>>;
@@ -1042,7 +1182,14 @@ mod tests {
                     .iter()
                     .filter(|(b, open)| (all || *open) && head.as_deref().is_none_or(|h| h == format!("o:{b}")))
                     .map(|(b, _)| {
-                        let repo = if m.fork_branches.contains(b) { "evil/r" } else { "o/r" };
+                        if m.null_repo_branches.contains(b) {
+                            return json!({"head": {"ref": b, "repo": null}});
+                        }
+                        let repo = if m.fork_branches.contains(b) {
+                            "evil/r".to_string()
+                        } else {
+                            m.full_name_override.clone().unwrap_or_else(|| "o/r".to_string())
+                        };
                         json!({"head": {"ref": b, "repo": {"full_name": repo}}})
                     })
                     .skip((page - 1) * per_page)
@@ -1050,18 +1197,31 @@ mod tests {
                     .collect();
                 ok(Value::Array(items))
             }
-            ("GET", "/repos/o/r/git/ref/heads/main") => ok(json!({"object":{"sha":"basesha"}})),
+            ("GET", "/repos/o/r/git/ref/heads/main") => ok(json!({"object":{"sha": MOCK_BASE_SHA}})),
             ("GET", p) if p.starts_with("/repos/o/r/git/ref/heads/optimizer/") => {
-                if m.branch_always_exists || m.branches.contains(p.trim_start_matches("/repos/o/r/git/ref/heads/")) { ok(json!({})) } else { missing() }
+                let b = p.trim_start_matches("/repos/o/r/git/ref/heads/");
+                if m.branch_always_exists || m.branches.contains(b) {
+                    ok(json!({"object": {"sha": m.tip(b)}}))
+                } else {
+                    missing()
+                }
             }
             ("GET", p) if p.starts_with("/repos/o/r/compare/") => {
+                if let Some(st) = m.compare_status {
+                    return (st, Json(json!({"message": "No common ancestor"})));
+                }
                 let spec = p.trim_start_matches("/repos/o/r/compare/");
-                let branch = spec.split_once("...").map(|(_, b)| b.to_string()).unwrap_or_default();
-                match m.compare.get(&branch) {
+                let head = spec.split_once("...").map(|(_, h)| h.to_string()).unwrap_or_default();
+                let branch = if is_sha(&head) { m.branch_for(&head) } else { Some(head) };
+                match branch.and_then(|b| m.compare.get(&b)) {
                     Some((ahead, files)) => {
                         let files: Vec<Value> =
                             files.iter().map(|(f, st)| json!({"filename": f, "status": st})).collect();
-                        ok(json!({"ahead_by": ahead, "files": files}))
+                        if m.compare_omit_files {
+                            ok(json!({"ahead_by": ahead}))
+                        } else {
+                            ok(json!({"ahead_by": ahead, "files": files}))
+                        }
                     }
                     None => missing(),
                 }
@@ -1076,7 +1236,8 @@ mod tests {
                 if reff == "main" || reff.is_empty() {
                     return if m.files.contains(&file) { ok(json!({})) } else { missing() };
                 }
-                match m.branch_files.get(&(reff, file)) {
+                let branch = if is_sha(&reff) { m.branch_for(&reff) } else { Some(reff) };
+                match branch.and_then(|b| m.branch_files.get(&(b, file)).cloned()) {
                     // GitHub wraps base64 at 60 columns
                     Some(b64) => {
                         let wrapped: Vec<String> = b64.as_bytes().chunks(60).map(|c| String::from_utf8_lossy(c).into_owned()).collect();
@@ -1090,6 +1251,7 @@ mod tests {
                     return (st, Json(json!({"message": "Reference already exists"})));
                 }
                 let r = body["ref"].as_str().unwrap_or("").trim_start_matches("refs/heads/").to_string();
+                m.tips.insert(r.clone(), body["sha"].as_str().unwrap_or("").to_string());
                 m.compare.insert(r.clone(), (0, vec![]));
                 m.branches.insert(r);
                 created(json!({}))
@@ -1104,11 +1266,19 @@ mod tests {
                 let file = p.trim_start_matches("/repos/o/r/contents/").to_string();
                 let branch = body["branch"].as_str().unwrap_or("").to_string();
                 let content = body["content"].as_str().unwrap_or("").to_string();
+                if m.tip_moves_before_put {
+                    // someone pushed after we verified: the tip is no longer what we checked
+                    m.tips.insert(branch.clone(), "a".repeat(40));
+                }
+                let parent = m.tip(&branch);
+                m.commits += 1;
+                let new_sha = fake_sha(&format!("commit{}", m.commits));
+                m.tips.insert(branch.clone(), new_sha.clone());
                 let entry = m.compare.entry(branch.clone()).or_insert((0, vec![]));
                 entry.0 += 1;
                 entry.1.push((file.clone(), "added".to_string()));
                 m.branch_files.insert((branch, file), content);
-                created(json!({}))
+                created(json!({"commit": {"sha": new_sha, "parents": [{"sha": parent}]}}))
             }
             ("POST", "/repos/o/r/pulls") => {
                 if let Some(st) = m.pr_status {
@@ -1119,9 +1289,25 @@ mod tests {
                     return (st, Json(json!({"message": "Validation Failed"})));
                 }
                 m.prs += 1;
+                let n = m.prs as u64;
                 let head = body["head"].as_str().unwrap_or("").to_string();
-                m.pulls.push((head, true));
-                created(json!({"html_url": format!("https://github.com/o/r/pull/{}", m.prs)}))
+                if m.tip_moves_before_pr {
+                    m.tips.insert(head.clone(), "c".repeat(40));
+                }
+                m.pulls.push((head.clone(), true));
+                m.pr_numbers.insert(n, head.clone());
+                let head_sha = if m.pr_omit_head_sha { Value::Null } else { json!(m.tip(&head)) };
+                created(json!({"html_url": format!("https://github.com/o/r/pull/{n}"), "number": n, "head": {"sha": head_sha}}))
+            }
+            ("PATCH", p) if p.starts_with("/repos/o/r/pulls/") => {
+                let n: u64 = p.trim_start_matches("/repos/o/r/pulls/").parse().unwrap_or(0);
+                m.closed_prs.push(n);
+                if let Some(b) = m.pr_numbers.get(&n).cloned() {
+                    for entry in m.pulls.iter_mut().filter(|(h, _)| *h == b) {
+                        entry.1 = false;
+                    }
+                }
+                ok(json!({"state": "closed"}))
             }
             ("DELETE", p) if p.starts_with("/repos/o/r/git/refs/heads/") => {
                 if let Some(st) = m.delete_status {
@@ -2099,6 +2285,12 @@ mod tests {
             ("our content plus an extra line", 1, vec![(path, "added")], Some(format!("{good}\n[x](http://evil.example)\n"))),
             ("no generated-on date", 1, vec![(path, "added")], Some("hello".to_string())),
             ("file missing from the branch", 1, vec![(path, "added")], None),
+            ("our file renamed into place", 1, vec![(path, "renamed")], Some(good.clone())),
+            ("our file copied into place", 1, vec![(path, "copied")], Some(good.clone())),
+            ("our file removed", 1, vec![(path, "removed")], Some(good.clone())),
+            ("date but no finding section", 1, vec![(path, "added")], Some("generated by the optimizer on 2020-01-01. nothing".to_string())),
+            ("unsanitised summary in the file", 1, vec![(path, "added")], Some(render_proposal(
+                &Proposal { summary: "x <b>bold</b> [l](http://e.example)".into(), ..prop.clone() }, "2020-05-05"))),
         ];
         for (name, ahead, files, content) in foreign {
             let (url, mock) = start_mock(true).await;
@@ -2110,11 +2302,11 @@ mod tests {
             assert!(untouched(&mock), "{name}: a foreign branch must never be written to, PR'd or deleted");
             assert!(logs(&buf).contains("not touching existing branch"), "{name}: {}", logs(&buf));
         }
-        // the compare API failing is an error for this finding, not a license to proceed
+        // no comparable history (compare 404) means a foreign branch: skipped, not retried as an error
         let (url, mock) = start_mock(true).await;
         mock.lock().unwrap().branches.insert(prop.branch.clone()); // no compare entry => 404
         let r = propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap();
-        assert_eq!((r.opened.len(), r.failed), (0, 1));
+        assert_eq!((r.opened.len(), r.skipped, r.failed), (0, 1, 0));
         assert!(untouched(&mock));
         // an empty orphan, and one with our own file (written on a different day), are resumed
         let (url, mock) = start_mock(true).await;
@@ -2218,7 +2410,7 @@ mod tests {
         let (url, mock) = start_mock(true).await;
         mock.lock().unwrap().pulls = others(101);
         let e = propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap_err();
-        assert!(e.to_string().contains("more than 100"), "{e}");
+        assert!(e.to_string().contains("at least 100"), "{e}");
         assert_eq!(mock.lock().unwrap().prs, 0);
         // a fork's optimizer/* branch is not ours and does not count
         let (url, mock) = start_mock(true).await;
@@ -2341,24 +2533,34 @@ mod tests {
             assert!(github(ok), "{ok}");
         }
         for bad in ["http://localhost.evil.com", "http://127.0.0.1.evil.com", "http://evil-localhost", "http://127.0.0.2:9",
-                    "http://gardian:7400", "http://x.svc", "http://[::2]:9"] {
+                    "http://gardian:7400", "http://x.svc", "http://[::2]:9", "http://10", "http://localhost.", "http://a..svc",
+                    "http://svc.cluster.local", "http://cluster.local"] {
             assert!(!github(bad), "{bad}");
+        }
+        // the url crate normalises these to 127.0.0.1: they ARE loopback, and are accepted as such
+        for ok in ["http://127.1:9", "http://0x7f.1:9", "http://2130706433:9"] {
+            assert!(github(ok) && gardian(ok), "{ok}");
         }
         // Gardian: also in-cluster names
         for ok in ["http://gardian:7400", "http://gardian.occitan-system.svc:7400", "http://gardian.occitan-system.svc.cluster.local:7400",
                    "http://localhost:7400", "http://[::1]:7400", "https://gardian.example.com"] {
             assert!(gardian(ok), "{ok}");
         }
+        for ok in ["http://gardian.occitan-system.SVC:7400", "http://svc.cluster.local:7400"] {
+            assert!(gardian(ok), "{ok}");
+        }
         for bad in ["http://gardian.evil.com", "http://localhost.evil.com", "http://127.0.0.1.evil.com", "http://10.0.0.5:7400",
-                    "http://evil.cluster.local.attacker.com", "http://svc.evil.com", "http://.svc", "http://[fe80::1]:7400"] {
+                    "http://evil.cluster.local.attacker.com", "http://svc.evil.com", "http://.svc", "http://[fe80::1]:7400",
+                    "http://10", "http://localhost.", "http://a..svc", "http://cluster.local", "http://xn--gardian-9ua.svc",
+                    "http://-gardian.svc", "http://gardian-.svc", "http://gardian.-x.svc"] {
             assert!(!gardian(bad), "{bad}");
         }
     }
 
     #[test]
     fn sanitiser_strips_variation_selectors_fillers_and_joiners() {
-        let s = "a\u{FE0F}b\u{E0100}c\u{034F}d\u{115F}e\u{1160}f\u{3164}g\u{FFA0}h\u{0890}i\u{1D173}j\u{13430}k";
-        assert_eq!(sanitize_summary(s), "abcdefghijk");
+        let s = "a\u{FE0F}b\u{E0100}c\u{034F}d\u{115F}e\u{1160}f\u{3164}g\u{FFA0}h\u{0890}i\u{1D173}j\u{13430}k\u{2800}l\u{17B4}m\u{17B5}n\u{180B}o\u{180C}p\u{180D}q";
+        assert_eq!(sanitize_summary(s), "abcdefghijklmnopq");
     }
 
     #[tokio::test]
@@ -2390,6 +2592,258 @@ mod tests {
             assert!(!t.contains("ghs_mock") && !t.contains("agent-secret-token"), "token leaked: {t}");
         }
         assert!(logs(&buf).contains("optimizer PR"), "the scenarios must have produced log output");
+    }
+
+    // ── tip pinning ─────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn verification_is_pinned_to_the_tip_commit_not_the_branch_name() {
+        let pool = pool().await;
+        let ids = seed(&pool, 1).await;
+        let tf = token_file();
+        let f = [finding("pattern", &ids, "s")];
+        let prop = build_proposals(&pool, &f).await.remove(0);
+        let (url, mock) = start_mock(true).await;
+        plant_branch(&mock, &prop, 1, &[(prop.path.as_str(), "added")], Some(render_proposal(&prop, "2026-01-01")));
+        assert_eq!(propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap().opened.len(), 1);
+        let tip = fake_sha(&prop.branch);
+        let m = mock.lock().unwrap();
+        let cmp = m.calls.iter().find(|c| c.1.starts_with("/repos/o/r/compare/")).expect("compare call");
+        assert!(cmp.1.ends_with(&format!("...{tip}")), "compare must name the pinned commit: {}", cmp.1);
+        assert!(m.calls.iter().any(|c| c.0 == "GET" && c.1.contains(&format!("ref={tip}"))), "contents read at the pinned sha");
+        // nothing about the resumed branch is verified through its (movable) name
+        assert!(!m.calls.iter().any(|c| c.1.starts_with("/repos/o/r/compare/") && c.1.contains("optimizer/")));
+        assert!(!m.calls.iter().any(|c| c.1.contains("/contents/") && c.1.contains(&format!("ref=refs/heads/{}", prop.branch))));
+    }
+
+    #[tokio::test]
+    async fn a_tip_that_moves_before_our_commit_aborts_without_a_pr() {
+        let pool = pool().await;
+        let ids = seed(&pool, 1).await;
+        let tf = token_file();
+        let f = [finding("pattern", &ids, "s")];
+        let prop = build_proposals(&pool, &f).await.remove(0);
+        for resumed in [false, true] {
+            let (url, mock) = start_mock(true).await;
+            if resumed {
+                plant_branch(&mock, &prop, 0, &[], None); // a verified-empty orphan
+            }
+            mock.lock().unwrap().tip_moves_before_put = true;
+            let (buf, guard) = capture_logs();
+            let r = propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap();
+            drop(guard);
+            assert_eq!((r.opened.len(), r.failed), (0, 1), "resumed={resumed}");
+            let m = mock.lock().unwrap();
+            assert_eq!(m.prs, 0, "no PR may be opened on someone else's tip (resumed={resumed})");
+            assert!(m.calls.iter().all(|c| c.0 != "DELETE"), "the branch is left alone (resumed={resumed})");
+            assert!(m.branches.contains(&prop.branch));
+            assert!(logs(&buf).contains("moved after verification"), "{}", logs(&buf));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_head_that_moves_before_the_pr_is_closed_again() {
+        let pool = pool().await;
+        let ids = seed(&pool, 1).await;
+        let tf = token_file();
+        let f = [finding("pattern", &ids, "s")];
+        let prop = build_proposals(&pool, &f).await.remove(0);
+        for resumed_with_file in [false, true] {
+            let (url, mock) = start_mock(true).await;
+            if resumed_with_file {
+                plant_branch(&mock, &prop, 1, &[(prop.path.as_str(), "added")], Some(render_proposal(&prop, "2026-01-01")));
+            }
+            mock.lock().unwrap().tip_moves_before_pr = true;
+            let (buf, guard) = capture_logs();
+            let r = propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap();
+            drop(guard);
+            assert_eq!((r.opened.len(), r.failed), (0, 1), "{resumed_with_file}");
+            let m = mock.lock().unwrap();
+            assert_eq!(m.prs, 1, "the PR was created and must then be closed");
+            assert_eq!(m.closed_prs, vec![1]);
+            assert!(m.pulls.iter().all(|(_, open)| !open), "no open PR may remain");
+            assert!(logs(&buf).contains("closed it again"), "{}", logs(&buf));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pr_response_without_a_head_sha_cannot_be_verified_and_is_closed() {
+        let pool = pool().await;
+        let ids = seed(&pool, 1).await;
+        let tf = token_file();
+        let (url, mock) = start_mock(true).await;
+        mock.lock().unwrap().pr_omit_head_sha = true;
+        let r = propose_prs(&pool, &open_cfg(&url, &tf, 3), &[finding("pattern", &ids, "s")]).await.unwrap();
+        assert_eq!((r.opened.len(), r.failed), (0, 1));
+        assert_eq!(mock.lock().unwrap().closed_prs, vec![1]);
+    }
+
+    #[tokio::test]
+    async fn compare_404_and_422_mean_foreign_history_other_errors_are_errors() {
+        let pool = pool().await;
+        let ids = seed(&pool, 1).await;
+        let tf = token_file();
+        let f = [finding("pattern", &ids, "s")];
+        let prop = build_proposals(&pool, &f).await.remove(0);
+        for (st, skipped) in [(AxStatus::NOT_FOUND, true), (AxStatus::UNPROCESSABLE_ENTITY, true), (AxStatus::INTERNAL_SERVER_ERROR, false)] {
+            let (url, mock) = start_mock(true).await;
+            plant_branch(&mock, &prop, 1, &[(prop.path.as_str(), "added")], Some(render_proposal(&prop, "2026-01-01")));
+            mock.lock().unwrap().compare_status = Some(st);
+            let (buf, guard) = capture_logs();
+            let r = propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap();
+            drop(guard);
+            assert_eq!((r.opened.len(), r.skipped, r.failed), (0, usize::from(skipped), usize::from(!skipped)), "{st}");
+            assert!(untouched(&mock), "{st}");
+            assert_eq!(logs(&buf).contains("not touching existing branch"), skipped, "{st}: {}", logs(&buf));
+        }
+    }
+
+    // ── review round 3 ──────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn a_resumable_orphan_survives_a_different_summary_on_the_next_sweep() {
+        let pool = pool().await;
+        let ids = seed(&pool, 1).await;
+        let tf = token_file();
+        // this sweep's finding words the summary differently from the run that wrote the file
+        let f = [finding("pattern", &ids, "brand new wording this sweep")];
+        let prop = build_proposals(&pool, &f).await.remove(0);
+        let written_earlier = render_proposal(&Proposal { summary: "the wording from the earlier sweep".into(), ..prop.clone() }, "2020-02-02");
+        let (url, mock) = start_mock(true).await;
+        plant_branch(&mock, &prop, 1, &[(prop.path.as_str(), "added")], Some(written_earlier));
+        let r = propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap();
+        assert_eq!((r.opened.len(), r.skipped, r.failed), (1, 0, 0), "an earlier summary must not make our own branch foreign");
+        assert!(mock.lock().unwrap().calls.iter().all(|c| c.0 != "PUT"), "the existing file is kept as written");
+        // but anything else in the file (here: other node ids, then non-UTF-8) is still foreign
+        let other = render_proposal(&Proposal { node_ids: vec!["deadbeef".into()], ..prop.clone() }, "2020-02-02");
+        for content in [Some(other), None] {
+            let (url, mock) = start_mock(true).await;
+            plant_branch(&mock, &prop, 1, &[(prop.path.as_str(), "added")], content);
+            if mock.lock().unwrap().branch_files.is_empty() {
+                // non-UTF-8 bytes in an otherwise well-formed branch
+                mock.lock().unwrap().branch_files.insert((prop.branch.clone(), prop.path.clone()), base64_encode(&[0xff, 0xfe, 0xfd, 0x80]));
+            }
+            let r = propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap();
+            assert_eq!((r.opened.len(), r.skipped), (0, 1));
+            assert!(untouched(&mock));
+        }
+    }
+
+    #[tokio::test]
+    async fn compare_without_a_files_list_is_foreign_even_when_zero_commits_ahead() {
+        let pool = pool().await;
+        let ids = seed(&pool, 1).await;
+        let tf = token_file();
+        let f = [finding("pattern", &ids, "s")];
+        let prop = build_proposals(&pool, &f).await.remove(0);
+        for ahead in [0u64, 1] {
+            let (url, mock) = start_mock(true).await;
+            plant_branch(&mock, &prop, ahead, &[], None);
+            mock.lock().unwrap().compare_omit_files = true;
+            let r = propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap();
+            assert_eq!((r.opened.len(), r.skipped, r.failed), (0, 1, 0), "ahead={ahead}");
+            assert!(untouched(&mock), "ahead={ahead}: a missing files list must not proceed to a PUT");
+        }
+    }
+
+    #[tokio::test]
+    async fn throttling_inside_cleanup_stops_the_sweep_and_a_failing_check_leaves_the_branch() {
+        let pool = pool().await;
+        let ids = seed(&pool, 3).await;
+        let tf = token_file();
+        let fs: Vec<SweepFinding> = ids.iter().map(|i| finding("pattern", std::slice::from_ref(i), "s")).collect();
+        // (a) the "does a PR exist?" re-check is throttled; (b) the DELETE itself is throttled
+        for which in ["recheck", "delete"] {
+            let (url, mock) = start_mock(true).await;
+            {
+                let mut m = mock.lock().unwrap();
+                m.put_status = Some(AxStatus::CONFLICT); // a failure after the branch was created
+                if which == "recheck" {
+                    m.head_pulls_override = Some((AxStatus::TOO_MANY_REQUESTS, json!({})));
+                } else {
+                    m.delete_status = Some(AxStatus::TOO_MANY_REQUESTS);
+                }
+            }
+            let r = propose_prs(&pool, &open_cfg(&url, &tf, 3), &fs).await.unwrap();
+            assert!(r.throttled, "{which}: the throttle must reach the sweep");
+            assert_eq!(mock.lock().unwrap().resolves, 1, "{which}: the loop must stop after the first finding");
+        }
+        // a non-throttle failure of the re-check: warn, leave the branch, never delete
+        let (url, mock) = start_mock(true).await;
+        {
+            let mut m = mock.lock().unwrap();
+            m.put_status = Some(AxStatus::CONFLICT);
+            m.head_pulls_override = Some((AxStatus::INTERNAL_SERVER_ERROR, json!({})));
+        }
+        let (buf, guard) = capture_logs();
+        let r = propose_prs(&pool, &open_cfg(&url, &tf, 3), &fs[..1]).await.unwrap();
+        drop(guard);
+        assert_eq!((r.opened.len(), r.failed, r.throttled), (0, 1, false));
+        assert!(mock.lock().unwrap().calls.iter().all(|c| c.0 != "DELETE"));
+        assert_eq!(mock.lock().unwrap().branches.len(), 1);
+        assert!(logs(&buf).contains("cannot confirm"), "{}", logs(&buf));
+    }
+
+    #[tokio::test]
+    async fn lookups_use_explicit_refs_the_pinned_sha_and_the_base_sha() {
+        let pool = pool().await;
+        let ids = seed(&pool, 1).await;
+        let tf = token_file();
+        let f = [finding("pattern", &ids, "s")];
+        let prop = build_proposals(&pool, &f).await.remove(0);
+        // new branch: the "merged earlier?" lookup names the BRANCH ref explicitly (never a tag)
+        let (url, mock) = start_mock(true).await;
+        propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap();
+        let want = format!("/repos/o/r/contents/{}?ref=refs/heads/main", prop.path);
+        assert!(mock.lock().unwrap().calls.iter().any(|c| c.0 == "GET" && c.1 == want), "base lookup must be {want}");
+        let post_ref = mock.lock().unwrap().calls.iter().find(|c| c.1 == "/repos/o/r/git/refs").unwrap().3.clone();
+        assert_eq!(post_ref["sha"], MOCK_BASE_SHA, "the branch is created at the base sha");
+        // resumed branch: compare base is the base SHA, head and contents ref are the tip SHA
+        let (url, mock) = start_mock(true).await;
+        plant_branch(&mock, &prop, 1, &[(prop.path.as_str(), "added")], Some(render_proposal(&prop, "2026-01-01")));
+        propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap();
+        let tip = fake_sha(&prop.branch);
+        let m = mock.lock().unwrap();
+        assert!(m.calls.iter().any(|c| c.1 == format!("/repos/o/r/compare/{MOCK_BASE_SHA}...{tip}")));
+        assert!(m.calls.iter().any(|c| c.1 == format!("/repos/o/r/contents/{}?ref={tip}", prop.path)));
+    }
+
+    #[tokio::test]
+    async fn open_pr_counting_boundaries_null_repo_and_case() {
+        let pool = pool().await;
+        let ids = seed(&pool, 1).await;
+        let tf = token_file();
+        let f = [finding("pattern", &ids, "s")];
+        let others = |n: usize| (0..n).map(|i| (format!("feature/f{i}"), true)).collect::<Vec<_>>();
+        let three_optimizer = || ["optimizer/a-1", "optimizer/b-2", "optimizer/c-3"].map(|b| (b.to_string(), true));
+        // head.repo null (a deleted fork) is not ours and not counted
+        let (url, mock) = start_mock(true).await;
+        {
+            let mut m = mock.lock().unwrap();
+            m.pulls = three_optimizer().to_vec();
+            m.null_repo_branches = m.pulls.iter().map(|(b, _)| b.clone()).collect();
+        }
+        assert_eq!(propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap().opened.len(), 1);
+        // a differently-cased full_name IS this repo and counts
+        let (url, mock) = start_mock(true).await;
+        {
+            let mut m = mock.lock().unwrap();
+            m.pulls = three_optimizer().to_vec();
+            m.full_name_override = Some("O/R".to_string());
+        }
+        assert_eq!(propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap().opened.len(), 0);
+        // exactly one full page (20), the empty page 2 ends the count: fine
+        let (url, mock) = start_mock(true).await;
+        mock.lock().unwrap().pulls = others(20);
+        assert_eq!(propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap().opened.len(), 1);
+        // 99 PRs are countable; exactly 100 (five full pages) cannot be told apart from "more"
+        let (url, mock) = start_mock(true).await;
+        mock.lock().unwrap().pulls = others(99);
+        assert_eq!(propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap().opened.len(), 1);
+        let (url, mock) = start_mock(true).await;
+        mock.lock().unwrap().pulls = others(100);
+        let e = propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap_err();
+        assert!(e.to_string().contains("at least 100"), "{e}");
     }
 
     #[test]
