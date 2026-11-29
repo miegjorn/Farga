@@ -1203,6 +1203,20 @@ mod tests {
         full_name_override: Option<String>,
         pr_numbers: std::collections::HashMap<u64, String>,
         closed_prs: Vec<u64>,
+        /// Commit message per branch's commit (as the compare API reports it).
+        msgs: std::collections::HashMap<String, String>,
+        /// Replaces the single commit object compare reports for a branch one commit ahead.
+        commit_override: Option<Value>,
+        compare_omit_commits: bool,
+        /// Replaces the contents-PUT response / the branch ref lookup / the base ref lookup.
+        put_response_override: Option<Value>,
+        ref_body_override: Option<Value>,
+        main_ref_override: Option<Value>,
+        /// PATCH (close PR): a forced status, or fail the first N attempts with a 500.
+        patch_status: Option<AxStatus>,
+        patch_failures_left: usize,
+        /// The pulls POST response carries no `number`.
+        pr_omit_number: bool,
         /// Every `optimizer/*` branch lookup answers "exists" and has a pull request.
         branch_always_exists: bool,
         /// The repository is public (default: private).
@@ -1303,26 +1317,37 @@ mod tests {
                     .iter()
                     .filter(|(b, open)| (all || *open) && head.as_deref().is_none_or(|h| h == format!("o:{b}")))
                     .map(|(b, _)| {
+                        let number = m.pr_numbers.iter().find(|(_, br)| *br == b).map(|(n, _)| *n).unwrap_or(0);
                         if m.null_repo_branches.contains(b) {
-                            return json!({"head": {"ref": b, "repo": null}});
+                            return json!({"number": number, "head": {"ref": b, "repo": null}});
                         }
                         let repo = if m.fork_branches.contains(b) {
                             "evil/r".to_string()
                         } else {
                             m.full_name_override.clone().unwrap_or_else(|| "o/r".to_string())
                         };
-                        json!({"head": {"ref": b, "repo": {"full_name": repo}}})
+                        json!({
+                            "number": number,
+                            "html_url": format!("https://github.com/o/r/pull/{number}"),
+                            "head": {"ref": b, "sha": m.tip(b), "repo": {"full_name": repo}}
+                        })
                     })
                     .skip((page - 1) * per_page)
                     .take(per_page)
                     .collect();
                 ok(Value::Array(items))
             }
-            ("GET", "/repos/o/r/git/ref/heads/main") => ok(json!({"object":{"sha": MOCK_BASE_SHA}})),
+            ("GET", "/repos/o/r/git/ref/heads/main") => match m.main_ref_override.clone() {
+                Some(v) => ok(v),
+                None => ok(json!({"object": {"type": "commit", "sha": MOCK_BASE_SHA}})),
+            },
             ("GET", p) if p.starts_with("/repos/o/r/git/ref/heads/optimizer/") => {
                 let b = p.trim_start_matches("/repos/o/r/git/ref/heads/");
                 if m.branch_always_exists || m.branches.contains(b) {
-                    ok(json!({"object": {"sha": m.tip(b)}}))
+                    match m.ref_body_override.clone() {
+                        Some(v) => ok(v),
+                        None => ok(json!({"object": {"type": "commit", "sha": m.tip(b)}})),
+                    }
                 } else {
                     missing()
                 }
@@ -1334,18 +1359,32 @@ mod tests {
                 let spec = p.trim_start_matches("/repos/o/r/compare/");
                 let head = spec.split_once("...").map(|(_, h)| h.to_string()).unwrap_or_default();
                 let branch = if is_sha(&head) { m.branch_for(&head) } else { Some(head) };
-                match branch.and_then(|b| m.compare.get(&b)) {
-                    Some((ahead, files)) => {
-                        let files: Vec<Value> =
-                            files.iter().map(|(f, st)| json!({"filename": f, "status": st})).collect();
-                        if m.compare_omit_files {
-                            ok(json!({"ahead_by": ahead}))
-                        } else {
-                            ok(json!({"ahead_by": ahead, "files": files}))
-                        }
-                    }
-                    None => missing(),
+                let Some(branch) = branch else { return missing() };
+                let Some((ahead, files)) = m.compare.get(&branch).cloned() else { return missing() };
+                let files: Vec<Value> = files.iter().map(|(f, st)| json!({"filename": f, "status": st})).collect();
+                // the commits compare would list: `ahead` of them, the last one being the tip
+                let tip = m.tip(&branch);
+                let message = m.msgs.get(&branch).cloned().unwrap_or_default();
+                let mut commits: Vec<Value> = Vec::new();
+                for i in 0..ahead {
+                    let sha = if i + 1 == ahead { tip.clone() } else { fake_sha(&format!("{branch}-c{i}")) };
+                    let parent = if i == 0 { MOCK_BASE_SHA.to_string() } else { fake_sha(&format!("{branch}-c{}", i - 1)) };
+                    commits.push(json!({"sha": sha, "parents": [{"sha": parent}], "commit": {"message": message}}));
                 }
+                if ahead == 1 {
+                    if let Some(c) = m.commit_override.clone() {
+                        commits = vec![c];
+                    }
+                }
+                let mut resp = json!({"ahead_by": ahead, "files": files, "commits": commits,
+                                      "merge_base_commit": {"sha": MOCK_BASE_SHA}});
+                if m.compare_omit_files {
+                    resp.as_object_mut().unwrap().remove("files");
+                }
+                if m.compare_omit_commits {
+                    resp.as_object_mut().unwrap().remove("commits");
+                }
+                ok(resp)
             }
             ("GET", p) if p.starts_with("/repos/o/r/contents/") => {
                 if let Some(st) = m.contents_status {
@@ -1395,17 +1434,28 @@ mod tests {
                 m.commits += 1;
                 let new_sha = fake_sha(&format!("commit{}", m.commits));
                 m.tips.insert(branch.clone(), new_sha.clone());
+                m.msgs.insert(branch.clone(), body["message"].as_str().unwrap_or("").to_string());
                 let entry = m.compare.entry(branch.clone()).or_insert((0, vec![]));
                 entry.0 += 1;
                 entry.1.push((file.clone(), "added".to_string()));
                 m.branch_files.insert((branch, file), content);
+                if let Some(v) = m.put_response_override.clone() {
+                    return created(v);
+                }
                 created(json!({"commit": {"sha": new_sha, "parents": [{"sha": parent}]}}))
             }
             ("POST", "/repos/o/r/pulls") => {
                 if let Some(st) = m.pr_status {
                     if m.pr_record_on_error {
+                        // the request succeeded server-side; only the response is lost / odd
+                        m.prs += 1;
+                        let n = m.prs as u64;
                         let head = body["head"].as_str().unwrap_or("").to_string();
-                        m.pulls.push((head, true));
+                        if m.tip_moves_before_pr {
+                            m.tips.insert(head.clone(), "c".repeat(40));
+                        }
+                        m.pulls.push((head.clone(), true));
+                        m.pr_numbers.insert(n, head);
                     }
                     return (st, Json(json!({"message": "Validation Failed"})));
                 }
@@ -1418,9 +1468,17 @@ mod tests {
                 m.pulls.push((head.clone(), true));
                 m.pr_numbers.insert(n, head.clone());
                 let head_sha = if m.pr_omit_head_sha { Value::Null } else { json!(m.tip(&head)) };
-                created(json!({"html_url": format!("https://github.com/o/r/pull/{n}"), "number": n, "head": {"sha": head_sha}}))
+                let number = if m.pr_omit_number { Value::Null } else { json!(n) };
+                created(json!({"html_url": format!("https://github.com/o/r/pull/{n}"), "number": number, "head": {"sha": head_sha}}))
             }
             ("PATCH", p) if p.starts_with("/repos/o/r/pulls/") => {
+                if m.patch_failures_left > 0 {
+                    m.patch_failures_left -= 1;
+                    return (AxStatus::INTERNAL_SERVER_ERROR, Json(json!({"message": "boom"})));
+                }
+                if let Some(st) = m.patch_status {
+                    return (st, Json(json!({"message": "no"})));
+                }
                 let n: u64 = p.trim_start_matches("/repos/o/r/pulls/").parse().unwrap_or(0);
                 m.closed_prs.push(n);
                 if let Some(b) = m.pr_numbers.get(&n).cloned() {
@@ -2272,15 +2330,7 @@ mod tests {
         let tf = token_file();
         let f = [finding("pattern", &ids, "s")];
         let prop = build_proposals(&pool, &f).await.remove(0);
-        {
-            let mut m = mock.lock().unwrap();
-            m.branches.insert(prop.branch.clone());
-            m.compare.insert(prop.branch.clone(), (1, vec![(prop.path.clone(), "added".to_string())]));
-            m.branch_files.insert(
-                (prop.branch.clone(), prop.path.clone()),
-                base64_encode(render_proposal(&prop, "2026-01-01").as_bytes()),
-            );
-        }
+        plant_branch(&mock, &prop, 1, &[(prop.path.as_str(), "added")], Some(render_proposal(&prop, "2026-01-01")));
         let r = propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap();
         assert_eq!(r.opened.len(), 1);
         {
@@ -2372,6 +2422,7 @@ mod tests {
         let mut m = mock.lock().unwrap();
         m.branches.insert(p.branch.clone());
         m.compare.insert(p.branch.clone(), (ahead, files.iter().map(|(f, st)| (f.to_string(), st.to_string())).collect()));
+        m.msgs.insert(p.branch.clone(), pr_title(p));
         if let Some(c) = content {
             m.branch_files.insert((p.branch.clone(), p.path.clone()), base64_encode(c.as_bytes()));
         }
@@ -2470,13 +2521,11 @@ mod tests {
             m.pr_status = Some(AxStatus::INTERNAL_SERVER_ERROR);
             m.pr_record_on_error = true;
         }
-        let (buf, guard) = capture_logs();
         let r = propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap();
-        drop(guard);
-        assert_eq!((r.opened.len(), r.failed), (0, 1));
+        // the PR exists and its head is the commit we wrote: it is adopted, not destroyed
+        assert_eq!((r.opened.len(), r.failed), (1, 0));
         assert!(mock.lock().unwrap().calls.iter().all(|c| c.0 != "DELETE"));
         assert_eq!(mock.lock().unwrap().branches.len(), 1);
-        assert!(logs(&buf).contains("leaving the branch in place"));
         // throttled after the branch was created: stop, leave the branch, no DELETE
         let (url, mock) = start_mock(true).await;
         mock.lock().unwrap().put_status = Some(AxStatus::TOO_MANY_REQUESTS);
@@ -2965,6 +3014,292 @@ mod tests {
         mock.lock().unwrap().pulls = others(100);
         let e = propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap_err();
         assert!(e.to_string().contains("at least 100"), "{e}");
+    }
+
+    // ── round 4 ─────────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn closing_a_mismatched_pr_is_retried_looked_up_and_loud() {
+        let pool = pool().await;
+        let ids = seed(&pool, 1).await;
+        let tf = token_file();
+        let f = [finding("pattern", &ids, "s")];
+        // first PATCH fails, the retry succeeds
+        let (url, mock) = start_mock(true).await;
+        {
+            let mut m = mock.lock().unwrap();
+            m.tip_moves_before_pr = true;
+            m.patch_failures_left = 1;
+        }
+        let (buf, guard) = capture_logs();
+        let r = propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap();
+        drop(guard);
+        assert_eq!((r.opened.len(), r.failed), (0, 1));
+        assert_eq!(mock.lock().unwrap().closed_prs, vec![1], "closed on the retry");
+        assert_eq!(mock.lock().unwrap().calls.iter().filter(|c| c.0 == "PATCH").count(), 2);
+        let out = logs(&buf);
+        assert!(out.contains("ERROR") && out.contains("attempt 1"), "{out}");
+        // both attempts fail: loud, and the PR stays open (so the operator must act)
+        let (url, mock) = start_mock(true).await;
+        {
+            let mut m = mock.lock().unwrap();
+            m.tip_moves_before_pr = true;
+            m.patch_status = Some(AxStatus::INTERNAL_SERVER_ERROR);
+        }
+        let (buf, guard) = capture_logs();
+        let r = propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap();
+        drop(guard);
+        assert_eq!((r.opened.len(), r.failed), (0, 1));
+        assert!(mock.lock().unwrap().closed_prs.is_empty());
+        assert!(mock.lock().unwrap().pulls.iter().any(|(_, open)| *open));
+        let out = logs(&buf);
+        assert!(out.contains("ERROR") && out.contains("COULD NOT CLOSE"), "{out}");
+        // a throttle while closing stops the sweep
+        let (url, mock) = start_mock(true).await;
+        {
+            let mut m = mock.lock().unwrap();
+            m.tip_moves_before_pr = true;
+            m.patch_status = Some(AxStatus::TOO_MANY_REQUESTS);
+        }
+        let (buf, guard) = capture_logs();
+        let r = propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap();
+        drop(guard);
+        assert!(r.throttled && r.opened.is_empty());
+        assert!(logs(&buf).contains("close it manually"));
+        // no `number` in the PR response: the PR is found by its head and closed
+        let (url, mock) = start_mock(true).await;
+        {
+            let mut m = mock.lock().unwrap();
+            m.tip_moves_before_pr = true;
+            m.pr_omit_number = true;
+        }
+        let r = propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap();
+        assert_eq!((r.opened.len(), r.failed), (0, 1));
+        assert_eq!(mock.lock().unwrap().closed_prs, vec![1]);
+        assert!(mock.lock().unwrap().calls.iter().any(|c| c.0 == "GET" && c.1.starts_with("/repos/o/r/pulls?head=o:")));
+    }
+
+    #[tokio::test]
+    async fn a_pr_whose_create_response_was_lost_is_adopted_when_its_head_is_right_and_closed_when_not() {
+        let pool = pool().await;
+        let ids = seed(&pool, 1).await;
+        let tf = token_file();
+        let f = [finding("pattern", &ids, "s")];
+        for st in [AxStatus::INTERNAL_SERVER_ERROR, AxStatus::UNPROCESSABLE_ENTITY] {
+            let (url, mock) = start_mock(true).await;
+            {
+                let mut m = mock.lock().unwrap();
+                m.pr_status = Some(st);
+                m.pr_record_on_error = true;
+            }
+            let r = propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap();
+            assert_eq!((r.opened.len(), r.failed), (1, 0), "{st}");
+            assert!(mock.lock().unwrap().calls.iter().all(|c| c.0 != "DELETE" && c.0 != "PATCH"), "{st}");
+        }
+        // the PR exists but its head is no longer our commit: closed
+        let (url, mock) = start_mock(true).await;
+        {
+            let mut m = mock.lock().unwrap();
+            m.pr_status = Some(AxStatus::INTERNAL_SERVER_ERROR);
+            m.pr_record_on_error = true;
+            m.tip_moves_before_pr = true;
+        }
+        let r = propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap();
+        assert_eq!((r.opened.len(), r.failed), (0, 1));
+        assert_eq!(mock.lock().unwrap().closed_prs, vec![1]);
+    }
+
+    /// Tiny deterministic generator, so the property test needs no extra dependency.
+    fn lcg(seed: &mut u64) -> u64 {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *seed >> 33
+    }
+
+    #[test]
+    fn sanitising_is_idempotent_and_never_leaves_edge_whitespace() {
+        let alphabet: Vec<&str> = vec![
+            "a", "b", "Z", " ", "  ", "\n", "\t", "www.", "WWW.", "w", ".", "://", ":", "/", "<", ">", "[", "]", "`", "@", "|",
+            "\u{200B}", "\u{202E}", "\u{FE0F}", "é", "日", "**Finding:** ", "\n\n**Nodes:**", "(", ")", "-", "x",
+        ];
+        let mut seed = 42u64;
+        for _ in 0..600 {
+            let len = (lcg(&mut seed) % 900) as usize;
+            let x: String = (0..len).map(|_| alphabet[(lcg(&mut seed) as usize) % alphabet.len()]).collect();
+            let once = sanitize_summary(&x);
+            assert_eq!(sanitize_summary(&once), once, "not idempotent for {x:?}");
+            assert_eq!(once, once.trim(), "edge whitespace for {x:?}");
+            assert!(once.chars().count() <= MAX_SUMMARY_CHARS);
+        }
+        // the review's case: truncation lands exactly on a space (position 500 is a space)
+        let x = format!("{} y", "a".repeat(499));
+        let once = sanitize_summary(&x);
+        assert_eq!(once, "a".repeat(499));
+        assert_eq!(sanitize_summary(&once), once);
+        let spaced = "a ".repeat(400);
+        let once = sanitize_summary(&spaced);
+        assert!(!once.ends_with(' ') && once.chars().count() <= 500);
+        assert_eq!(sanitize_summary(&once), once);
+    }
+
+    #[tokio::test]
+    async fn long_and_label_containing_summaries_still_resume() {
+        let pool = pool().await;
+        let ids = seed(&pool, 1).await;
+        let tf = token_file();
+        for summary in ["a ".repeat(400), "see **Finding:** inside and **Nodes:** too".to_string()] {
+            let f = [finding("pattern", &ids, &summary)];
+            let prop = build_proposals(&pool, &f).await.remove(0);
+            let (url, mock) = start_mock(true).await;
+            plant_branch(&mock, &prop, 1, &[(prop.path.as_str(), "added")], Some(render_proposal(&prop, "2026-01-01")));
+            let r = propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap();
+            assert_eq!((r.opened.len(), r.skipped, r.failed), (1, 0, 0), "{summary:?}");
+            assert!(mock.lock().unwrap().calls.iter().all(|c| c.0 != "PUT"));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_single_commit_on_a_resumed_branch_must_be_ours() {
+        let pool = pool().await;
+        let ids = seed(&pool, 1).await;
+        let tf = token_file();
+        let f = [finding("pattern", &ids, "s")];
+        let prop = build_proposals(&pool, &f).await.remove(0);
+        let tip = fake_sha(&prop.branch);
+        let title = pr_title(&prop);
+        let other = "d".repeat(40);
+        let good = |sha: &str, parents: Value, message: Value| json!({"sha": sha, "parents": parents, "commit": {"message": message}});
+        let bad: Vec<(&str, Value)> = vec![
+            ("not the tip", good(&other, json!([{"sha": MOCK_BASE_SHA}]), json!(title))),
+            ("different parent", good(&tip, json!([{"sha": other}]), json!(title))),
+            ("no parent", good(&tip, json!([]), json!(title))),
+            ("two parents", good(&tip, json!([{"sha": MOCK_BASE_SHA}, {"sha": other}]), json!(title))),
+            ("different message", good(&tip, json!([{"sha": MOCK_BASE_SHA}]), json!("optimizer: hacked"))),
+            ("message missing", good(&tip, json!([{"sha": MOCK_BASE_SHA}]), Value::Null)),
+            ("no parents key", json!({"sha": tip, "commit": {"message": title}})),
+        ];
+        for (name, commit) in bad {
+            let (url, mock) = start_mock(true).await;
+            plant_branch(&mock, &prop, 1, &[(prop.path.as_str(), "added")], Some(render_proposal(&prop, "2026-01-01")));
+            mock.lock().unwrap().commit_override = Some(commit);
+            let r = propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap();
+            assert_eq!((r.opened.len(), r.skipped, r.failed), (0, 1, 0), "{name}");
+            assert!(untouched(&mock), "{name}");
+        }
+        // no commits list at all
+        let (url, mock) = start_mock(true).await;
+        plant_branch(&mock, &prop, 1, &[(prop.path.as_str(), "added")], Some(render_proposal(&prop, "2026-01-01")));
+        mock.lock().unwrap().compare_omit_commits = true;
+        assert_eq!(propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap().skipped, 1);
+        // a commits list that disagrees with ahead_by = 0
+        let (url, mock) = start_mock(true).await;
+        plant_branch(&mock, &prop, 0, &[], None);
+        mock.lock().unwrap().commit_override = Some(good(&tip, json!([{"sha": MOCK_BASE_SHA}]), json!(title)));
+        mock.lock().unwrap().compare.insert(prop.branch.clone(), (0, vec![]));
+        assert_eq!(propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap().opened.len(), 1, "ahead 0 ignores the override");
+        // and the genuine article passes
+        let (url, mock) = start_mock(true).await;
+        plant_branch(&mock, &prop, 1, &[(prop.path.as_str(), "added")], Some(render_proposal(&prop, "2026-01-01")));
+        mock.lock().unwrap().commit_override = Some(good(&tip, json!([{"sha": MOCK_BASE_SHA}]), json!(title)));
+        assert_eq!(propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap().opened.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn ref_lookups_must_resolve_to_commits() {
+        let pool = pool().await;
+        let ids = seed(&pool, 1).await;
+        let tf = token_file();
+        let f = [finding("pattern", &ids, "s")];
+        let prop = build_proposals(&pool, &f).await.remove(0);
+        let hex = "e".repeat(40);
+        let variants = [
+            json!({}),
+            json!({"object": {}}),
+            json!({"object": {"type": "tag", "sha": hex}}),
+            json!({"object": {"type": "commit", "sha": "not-a-sha"}}),
+            json!({"object": {"sha": hex}}),
+        ];
+        for v in variants {
+            // the base branch
+            let (url, mock) = start_mock(true).await;
+            mock.lock().unwrap().main_ref_override = Some(v.clone());
+            let r = propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap();
+            assert_eq!((r.opened.len(), r.failed), (0, 1), "base {v}");
+            assert!(untouched(&mock), "base {v}");
+            // the branch tip
+            let (url, mock) = start_mock(true).await;
+            plant_branch(&mock, &prop, 0, &[], None);
+            mock.lock().unwrap().ref_body_override = Some(v.clone());
+            let r = propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap();
+            assert_eq!((r.opened.len(), r.failed), (0, 1), "tip {v}");
+            assert!(untouched(&mock), "tip {v}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_put_response_must_show_our_commit_on_the_verified_parent() {
+        let pool = pool().await;
+        let ids = seed(&pool, 1).await;
+        let tf = token_file();
+        let f = [finding("pattern", &ids, "s")];
+        let hex = "f".repeat(40);
+        let aborts = [
+            ("zero parents", json!({"commit": {"sha": hex, "parents": []}})),
+            ("two parents", json!({"commit": {"sha": hex, "parents": [{"sha": MOCK_BASE_SHA}, {"sha": hex}]}})),
+            ("a different parent", json!({"commit": {"sha": hex, "parents": [{"sha": hex}]}})),
+            ("no commit object", json!({})),
+            ("no parents key", json!({"commit": {"sha": hex}})),
+        ];
+        for (name, resp) in aborts {
+            let (url, mock) = start_mock(true).await;
+            mock.lock().unwrap().put_response_override = Some(resp);
+            let r = propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap();
+            assert_eq!((r.opened.len(), r.failed), (0, 1), "{name}");
+            let m = mock.lock().unwrap();
+            assert_eq!(m.prs, 0, "{name}: no PR on an unverified commit");
+            assert!(m.calls.iter().all(|c| c.0 != "DELETE"), "{name}: abort leaves the branch alone");
+        }
+        // right parent but no usable commit sha: an error, and no PR
+        for sha in [json!("not-hex"), json!(7), Value::Null] {
+            let (url, mock) = start_mock(true).await;
+            mock.lock().unwrap().put_response_override = Some(json!({"commit": {"sha": sha, "parents": [{"sha": MOCK_BASE_SHA}]}}));
+            let r = propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap();
+            assert_eq!((r.opened.len(), r.failed), (0, 1), "{sha}");
+            assert_eq!(mock.lock().unwrap().prs, 0, "{sha}");
+        }
+    }
+
+    #[test]
+    fn sanitiser_strips_the_remaining_default_ignorables_and_keeps_visible_neighbours() {
+        let stripped = "a\u{2065}b\u{FFF0}c\u{FFF8}d\u{E0080}e\u{E00FF}f\u{E01F0}g\u{E0FFF}h\u{180F}i";
+        assert_eq!(sanitize_summary(stripped), "abcdefghi");
+        // visible neighbours of the stripped ranges survive
+        for keep in ['\u{1810}', '\u{17B6}', '\u{17B3}', '\u{FFFC}', '\u{2070}', '\u{E1000}'] {
+            let s = format!("a{keep}b");
+            assert_eq!(sanitize_summary(&s), s, "U+{:04X} must be kept", keep as u32);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_branch_that_moved_away_and_came_back_verifies_at_the_immutable_sha() {
+        // ABA: the tip was elsewhere in between but is back at the commit we pinned. Everything
+        // we verified is content-addressed at that sha, so proceeding is safe.
+        let pool = pool().await;
+        let ids = seed(&pool, 1).await;
+        let tf = token_file();
+        let f = [finding("pattern", &ids, "s")];
+        let prop = build_proposals(&pool, &f).await.remove(0);
+        let (url, mock) = start_mock(true).await;
+        plant_branch(&mock, &prop, 0, &[], None);
+        {
+            let mut m = mock.lock().unwrap();
+            m.tips.insert(prop.branch.clone(), "a".repeat(40)); // away ...
+            m.tips.insert(prop.branch.clone(), fake_sha(&prop.branch)); // ... and back
+        }
+        let r = propose_prs(&pool, &open_cfg(&url, &tf, 3), &f).await.unwrap();
+        assert_eq!((r.opened.len(), r.failed), (1, 0));
+        let m = mock.lock().unwrap();
+        let put = m.calls.iter().find(|c| c.0 == "PUT").unwrap();
+        assert_eq!(put.3["branch"], prop.branch.as_str());
     }
 
     #[test]
