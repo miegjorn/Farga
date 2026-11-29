@@ -70,6 +70,10 @@ pub struct PrSettings {
     pub github_api: Option<String>,
     pub max_open_prs: Option<String>,
     pub allow_public_repo: Option<String>,
+    /// `OPTIMIZER_PROPOSALS_DIR`: where dry-run writes proposal files.
+    pub proposals_dir: Option<String>,
+    /// `FARGA_DB`: the default proposals directory sits beside it.
+    pub db_path: Option<String>,
 }
 
 impl PrSettings {
@@ -91,6 +95,8 @@ impl PrSettings {
             github_api: v("OPTIMIZER_GITHUB_API_URL"),
             max_open_prs: v("OPTIMIZER_MAX_OPEN_PRS"),
             allow_public_repo: v("OPTIMIZER_ALLOW_PUBLIC_REPO"),
+            proposals_dir: v("OPTIMIZER_PROPOSALS_DIR"),
+            db_path: v("FARGA_DB"),
         }
     }
 }
@@ -109,6 +115,8 @@ pub struct PrConfig {
     pub max_open_prs: usize,
     /// Proposals are published: refuse a public repo unless this is explicitly set.
     pub allow_public_repo: bool,
+    /// Dry-run writes the rendered proposals here (`None`: logs only). Never used by `open`.
+    pub proposals_dir: Option<std::path::PathBuf>,
 }
 
 fn nonempty(s: &Option<String>) -> Option<&str> {
@@ -181,6 +189,7 @@ impl PrConfig {
             github_api: DEFAULT_GITHUB_API.to_string(),
             max_open_prs: DEFAULT_MAX_OPEN_PRS,
             allow_public_repo: false,
+            proposals_dir: None,
         };
         if mode == PrMode::Off {
             return Ok(cfg);
@@ -225,6 +234,12 @@ impl PrConfig {
         }
         cfg.allow_public_repo = nonempty(&s.allow_public_repo)
             .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
+        if mode == PrMode::DryRun {
+            cfg.proposals_dir = Some(match nonempty(&s.proposals_dir) {
+                Some(d) => std::path::PathBuf::from(d),
+                None => crate::proposal_sink::default_dir(s.db_path.as_deref()),
+            });
+        }
         if let Some(c) = nonempty(&s.capability) {
             if !name_ok(c) {
                 bail!("OPTIMIZER_GARDIAN_CAPABILITY contains unsupported characters");
@@ -279,6 +294,8 @@ pub struct PrReport {
     pub skipped: usize,
     /// Would have been opened (dry-run).
     pub planned: usize,
+    /// New proposal files written to the local sink (dry-run).
+    pub written: usize,
     pub failed: usize,
     /// GitHub answered 403/429: the PR phase stopped early.
     pub throttled: bool,
@@ -1070,6 +1087,23 @@ pub async fn propose_prs(pool: &SqlitePool, cfg: &PrConfig, findings: &[SweepFin
             tracing::info!("optimizer PR (dry-run): would open branch {} adding {}", p.branch, p.path);
             report.planned += 1;
         }
+        if let Some(dir) = &cfg.proposals_dir {
+            let date = chrono::Utc::now().format("%Y-%m-%d").to_string();
+            let batch: Vec<&Proposal> = proposals.iter().take(cfg.max_prs).collect();
+            let s = crate::proposal_sink::write_proposals(
+                dir,
+                &batch,
+                &date,
+                crate::proposal_sink::MAX_FILES,
+                crate::proposal_sink::RETENTION,
+                std::time::SystemTime::now(),
+            );
+            tracing::info!(
+                "optimizer proposals (dry-run): {} written to {}, {} already there, {} failed, {} pruned",
+                s.written, dir.display(), s.existing, s.failed, s.pruned
+            );
+            report.written = s.written;
+        }
         return Ok(report);
     }
 
@@ -1535,6 +1569,7 @@ mod tests {
             github_api: base_url.into(),
             max_open_prs: 3,
             allow_public_repo: false,
+            proposals_dir: None,
         }
     }
 
@@ -1749,6 +1784,100 @@ mod tests {
         let r = propose_prs(&pool, &cfg, &f).await.unwrap();
         assert_eq!((r.planned, r.opened.len()), (1, 0));
         assert!(mock.lock().unwrap().calls.is_empty(), "no gardian and no github calls");
+    }
+
+    fn dir_names(d: &std::path::Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(d)
+            .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+            .unwrap_or_default();
+        v.sort();
+        v
+    }
+
+    #[tokio::test]
+    async fn dry_run_writes_local_files_and_hostile_findings_cannot_choose_the_path() {
+        let pool = pool().await;
+        let real = seed(&pool, 1).await;
+        let (url, mock) = start_mock(true).await;
+        let tf = token_file();
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("sink");
+        let mut cfg = open_cfg(&url, &tf, 3);
+        cfg.mode = PrMode::DryRun;
+        cfg.proposals_dir = Some(dir.clone());
+        let evil_ids = vec![real[0].clone(), "../../etc/passwd".into(), "ghost-id".into()];
+        let fs = [
+            finding("x/../../escape", &real, "unknown category: dropped"),
+            finding("pattern", &["../../etc/passwd".into()], "no valid ids: dropped"),
+            finding("pattern", &evil_ids, "see [here](http://evil.example/x) <img src=x onerror=1> `cmd` ../../../etc/cron.d/x"),
+        ];
+        let r = propose_prs(&pool, &cfg, &fs).await.unwrap();
+        assert_eq!((r.planned, r.written, r.opened.len()), (1, 1, 0));
+        // exactly one file, named only from the category and the hash, and nothing outside the dir
+        let files = dir_names(&dir);
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert!(crate::proposal_sink::is_our_file_name(&files[0]) && files[0].starts_with("pattern-"), "{files:?}");
+        assert_eq!(dir_names(root.path()), vec!["sink".to_string()]);
+        let text = std::fs::read_to_string(dir.join(&files[0])).unwrap();
+        assert!(!text.contains("<img") && !text.contains("](") && !text.contains("://") && !text.contains("onerror=1>"));
+        assert!(text.contains(&real[0]) && !text.contains("passwd") && !text.contains("ghost-id"));
+        // the next sweep with the same finding does not rewrite or duplicate
+        let r = propose_prs(&pool, &cfg, &fs).await.unwrap();
+        assert_eq!((r.planned, r.written), (1, 0));
+        assert_eq!(dir_names(&dir), files);
+        assert!(mock.lock().unwrap().calls.is_empty(), "dry-run never calls Gardian or GitHub");
+    }
+
+    #[tokio::test]
+    async fn nothing_is_written_unless_the_mode_is_dry_run() {
+        let pool = pool().await;
+        let ids = seed(&pool, 1).await;
+        let (url, _mock) = start_mock(true).await;
+        let tf = token_file();
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("sink");
+        let f = [finding("pattern", &ids, "s")];
+        for mode in [PrMode::Off, PrMode::Open] {
+            let mut cfg = open_cfg(&url, &tf, 3);
+            cfg.mode = mode;
+            cfg.proposals_dir = Some(dir.clone());
+            let r = propose_prs(&pool, &cfg, &f).await.unwrap();
+            assert_eq!(r.written, 0);
+            assert!(!dir.exists(), "{mode:?} must not create or fill the local sink");
+        }
+        // dry-run without a directory (logs only) writes nothing either
+        let mut cfg = open_cfg(&url, &tf, 3);
+        cfg.mode = PrMode::DryRun;
+        let r = propose_prs(&pool, &cfg, &f).await.unwrap();
+        assert_eq!((r.planned, r.written), (1, 0));
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn proposals_dir_is_configured_only_for_dry_run_and_defaults_beside_the_database() {
+        let s = |mode: &str, dir: Option<&str>, db: Option<&str>| PrSettings {
+            mode: Some(mode.into()),
+            proposals_dir: dir.map(Into::into),
+            db_path: db.map(Into::into),
+            gardian_url: Some("http://g:7400".into()),
+            token_file: Some("/t".into()),
+            repo: Some("o/r".into()),
+            ..Default::default()
+        };
+        let c = PrConfig::from_settings(&s("dry-run", None, Some("/data/farga.db"))).unwrap();
+        assert_eq!(c.proposals_dir, Some(std::path::PathBuf::from("/data/optimizer/proposals")));
+        let c = PrConfig::from_settings(&s("dry-run", Some("/x/y"), Some("/data/farga.db"))).unwrap();
+        assert_eq!(c.proposals_dir, Some(std::path::PathBuf::from("/x/y")));
+        assert!(PrConfig::from_settings(&s("off", Some("/x"), None)).unwrap().proposals_dir.is_none());
+        assert!(PrConfig::from_settings(&s("open", Some("/x"), None)).unwrap().proposals_dir.is_none());
+        // the variable names are pinned
+        let m: std::collections::HashMap<&str, &str> =
+            [("OPTIMIZER_PR_MODE", "dry-run"), ("OPTIMIZER_PROPOSALS_DIR", "/p"), ("FARGA_DB", "/d/f.db")].into();
+        let c = PrConfig::from_settings(&PrSettings::from_lookup(|n| m.get(n).map(|v| v.to_string()))).unwrap();
+        assert_eq!(c.proposals_dir, Some(std::path::PathBuf::from("/p")));
+        let m: std::collections::HashMap<&str, &str> = [("OPTIMIZER_PR_MODE", "dry-run"), ("FARGA_DB", "/d/f.db")].into();
+        let c = PrConfig::from_settings(&PrSettings::from_lookup(|n| m.get(n).map(|v| v.to_string()))).unwrap();
+        assert_eq!(c.proposals_dir, Some(std::path::PathBuf::from("/d/optimizer/proposals")));
     }
 
     #[tokio::test]
