@@ -29,6 +29,9 @@ pub async fn post_signals(
 #[derive(Deserialize)]
 pub struct RecentQuery { pub project: String, pub since: Option<String> }
 
+/// Raw row: content, project, source, created_at.
+type SignalRow = (Option<String>, Option<String>, Option<String>, String);
+
 /// A `Signal` plus its creation time. Additive: old clients that deserialize into
 /// `Signal` ignore the extra `created_at` field.
 #[derive(Serialize)]
@@ -45,7 +48,7 @@ pub async fn get_recent_signals(
     State(s): State<AppState>,
     Query(q): Query<RecentQuery>,
 ) -> Json<Vec<RecentSignal>> {
-    let rows: Vec<(Option<String>, Option<String>, Option<String>, String)> = sqlx::query_as(
+    let rows: Vec<SignalRow> = sqlx::query_as(
         "SELECT content, project, source, created_at FROM nodes WHERE kind = 'Signal' AND project = ? AND stale = 0 ORDER BY created_at DESC LIMIT 100"
     )
     .bind(&q.project)
@@ -56,7 +59,8 @@ pub async fn get_recent_signals(
     Json(rows.into_iter().map(|(content, project, source, created_at)| RecentSignal {
         project: project.unwrap_or_default(),
         content: content.unwrap_or_default(),
-        source: source.unwrap_or_else(|| "unknown".into()),
+        // Re-clean on read (defence in depth); NULL/legacy rows read as "unknown".
+        source: source.as_deref().and_then(clean_source).unwrap_or_else(|| "unknown".into()),
         created_at,
     }).collect())
 }

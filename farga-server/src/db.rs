@@ -12,16 +12,19 @@ type AssessmentRow = (String, Option<String>, Option<String>, Option<String>, Op
 /// Max stored length of a node's writer-supplied `source`.
 pub const MAX_SOURCE_LEN: usize = 64;
 
-/// Sanitise a client-supplied `source` label: printable ASCII only (anything else becomes
-/// `?`), trimmed, truncated to [`MAX_SOURCE_LEN`]. Empty after cleaning => `None`.
+/// Sanitise a client-supplied `source` label. It is untrusted, self-declared data that
+/// agents ingest and the CLI prints, so the charset is a strict allowlist
+/// `[A-Za-z0-9._:/@-]` with no spaces (anything else, including whitespace inside the label,
+/// becomes `-`). Input is trimmed first and the result truncated to [`MAX_SOURCE_LEN`].
+/// Empty after trimming => `None`.
 pub fn clean_source(s: &str) -> Option<String> {
     let c: String = s
+        .trim()
         .chars()
-        .map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { '?' })
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '@' | '-') { c } else { '-' })
         .take(MAX_SOURCE_LEN)
         .collect();
-    let c = c.trim();
-    (!c.is_empty()).then(|| c.to_string())
+    (!c.is_empty()).then_some(c)
 }
 
 pub async fn insert_node(pool: &SqlitePool, node: &Node) -> Result<()> {

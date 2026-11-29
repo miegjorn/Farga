@@ -273,7 +273,8 @@ async fn call_tool(state: &AppState, name: &str, args: &Value) -> anyhow::Result
         "write_signal" => {
             let project = args["project"].as_str().unwrap_or("").to_string();
             let content = args["content"].as_str().unwrap_or("").to_string();
-            let source = args["source"].as_str().unwrap_or("agent").to_string();
+            // Clean first, then apply the documented default (blank/garbage => "agent").
+            let source = args["source"].as_str().and_then(clean_source).unwrap_or_else(|| "agent".to_string());
             let ttl_hours: Option<f64> = args["ttl_hours"].as_f64();
             let supersedes: Option<String> = args["supersedes"].as_str().map(|s| s.to_string());
 
@@ -286,7 +287,7 @@ async fn call_tool(state: &AppState, name: &str, args: &Value) -> anyhow::Result
             let sig = Signal { project: project.clone(), content, source };
             let node = Node::new(NodeKind::Signal, Some(project), Some(sig.content.clone()));
             let node_id = node.id.clone();
-            insert_node_with_source(&state.pool, &node, clean_source(&sig.source).as_deref()).await
+            insert_node_with_source(&state.pool, &node, Some(sig.source.as_str())).await
                 .map_err(|e| anyhow::anyhow!("insert failed: {}", e))?;
 
             // Apply TTL: set expires_at on the newly inserted node.
