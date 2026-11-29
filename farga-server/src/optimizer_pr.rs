@@ -304,6 +304,8 @@ fn is_format_char(c: char) -> bool {
         // variation selectors and the combining grapheme joiner: invisible modifiers
         | '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}' | '\u{034F}'
         | '\u{2800}' | '\u{17B4}'..='\u{17B5}' | '\u{180B}'..='\u{180F}'
+        // remaining default-ignorable code points
+        | '\u{2065}' | '\u{FFF0}'..='\u{FFF8}' | '\u{E0080}'..='\u{E00FF}' | '\u{E01F0}'..='\u{E0FFF}'
         // Hangul/Halfwidth filler characters: render as blanks
         | '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}')
 }
@@ -344,7 +346,10 @@ pub fn sanitize_summary(s: &str) -> String {
     let flat = flat.replace("://", ": //");
     let collapsed = flat.split_whitespace().collect::<Vec<_>>().join(" ");
     let collapsed = break_www(&collapsed);
-    collapsed.chars().take(MAX_SUMMARY_CHARS).collect()
+    // truncate, then trim again: cutting at a space would otherwise leave a trailing one, and
+    // sanitising must be idempotent (a stored summary is re-sanitised when a branch is resumed)
+    let truncated: String = collapsed.chars().take(MAX_SUMMARY_CHARS).collect();
+    truncated.trim_end().to_string()
 }
 
 /// Validate findings against the graph and turn them into proposals. Drops unknown
@@ -582,7 +587,8 @@ fn sole_parent(v: &Value) -> Option<&str> {
 /// between the run that wrote the file and a later one that resumes it.
 fn proposal_fields(content: &str) -> Option<(&str, &str)> {
     let date = proposal_date(content)?;
-    let rest = content.split("**Finding:** ").nth(1)?;
+    // the FIRST label is ours; the summary itself may contain the same text
+    let (_, rest) = content.split_once("**Finding:** ")?;
     let summary = rest.split("\n\n**Nodes:**").next()?;
     Some((date, summary))
 }
@@ -637,11 +643,16 @@ async fn has_pull_request(gh: &Gh<'_>, cfg: &PrConfig, branch: &str) -> Result<b
 }
 
 /// An existing branch with our name is only resumed if it is exactly what we would have made:
-/// at most one commit on top of `base_sha`, adding only our proposal file, with content equal
-/// to our own rendering. Anything else (extra commits, other files, workflow edits, changed
-/// content, unrelated history) is a foreign or tampered branch: `Err(reason)` and it is never
-/// touched. Everything is evaluated at the PINNED commit `tip0` (never the branch name), so a
-/// same-named tag cannot be read and a moving branch cannot change what was verified.
+/// at most one commit on top of the base history, adding only our proposal file, with content
+/// equal to our own rendering, and (for that one commit) our own commit message and sha. Anything
+/// else (extra commits, other files, workflow edits, changed content, a different commit
+/// message or parent, unrelated history) is a foreign or tampered branch: `Err(reason)` and it
+/// is never touched. Everything is evaluated at the PINNED commit `tip0` (never the branch
+/// name), so a same-named tag cannot be read and a moving branch cannot change what was verified.
+///
+/// Note what this does NOT prove: who wrote the commit. Anyone able to push `optimizer/**` can
+/// create a commit with exactly our content and message; that is why a ruleset must restrict
+/// those refs to the App (see the README's deployment requirements).
 async fn verify_resume(
     gh: &Gh<'_>,
     base_sha: &str,
@@ -662,9 +673,12 @@ async fn verify_resume(
     let Some(files) = v["files"].as_array().map(Vec::as_slice) else {
         return Ok(Err("compare response has no files list".into()));
     };
+    let Some(commits) = v["commits"].as_array().map(Vec::as_slice) else {
+        return Ok(Err("compare response has no commits list".into()));
+    };
     match ahead {
-        0 if files.is_empty() => return Ok(Ok(false)), // an empty branch: just add the file
-        0 => return Ok(Err("branch has file changes but no commits ahead".into())),
+        0 if files.is_empty() && commits.is_empty() => return Ok(Ok(false)), // empty: just add the file
+        0 => return Ok(Err("branch has changes but no commits ahead".into())),
         1 => {}
         n => return Ok(Err(format!("branch has {n} commits ahead of the base"))),
     }
@@ -673,6 +687,25 @@ async fn verify_resume(
     };
     if f["filename"].as_str() != Some(p.path.as_str()) || f["status"].as_str() != Some("added") {
         return Ok(Err("branch changes something other than adding the proposal file".into()));
+    }
+    // Provenance of the one commit: it is the pinned tip, sits directly on the base history
+    // (its only parent is the merge base, so no merge or hidden ancestor) and carries our
+    // constant commit message.
+    let [c] = commits else {
+        return Ok(Err(format!("compare lists {} commits, expected exactly 1", commits.len())));
+    };
+    let merge_base = v["merge_base_commit"]["sha"].as_str().filter(|s| is_sha(s));
+    let one_parent = match c["parents"].as_array().map(Vec::as_slice) {
+        Some([only]) => only["sha"].as_str(),
+        _ => None,
+    };
+    let message = pr_title(p);
+    if c["sha"].as_str() != Some(tip0)
+        || merge_base.is_none()
+        || one_parent != merge_base
+        || c["commit"]["message"].as_str() != Some(message.as_str())
+    {
+        return Ok(Err("the branch's commit is not the single commit the optimizer would have made (tip, parent or message differs)".into()));
     }
     let (st, v) = gh.call(Method::GET, &format!("contents/{}?ref={tip0}", p.path), None).await?;
     if st != StatusCode::OK {
@@ -700,6 +733,94 @@ async fn verify_resume(
     }
 }
 
+/// The first pull request (any state) whose head is `branch`: (number, head sha, html url).
+async fn find_pull_request(gh: &Gh<'_>, cfg: &PrConfig, branch: &str) -> Result<Option<(u64, Option<String>, String)>> {
+    let owner = cfg.repo.split('/').next().unwrap_or("");
+    let (st, v) = gh.call(Method::GET, &format!("pulls?head={owner}:{branch}&state=all&per_page=1"), None).await?;
+    if st != StatusCode::OK {
+        bail!("looking up the pull request returned {st}");
+    }
+    let Some(items) = v.as_array() else {
+        bail!("unexpected response looking up the pull request");
+    };
+    Ok(items.first().and_then(|pr| {
+        Some((
+            pr["number"].as_u64()?,
+            pr["head"]["sha"].as_str().map(str::to_string),
+            pr["html_url"].as_str().unwrap_or("").to_string(),
+        ))
+    }))
+}
+
+/// Close a pull request whose head is not the commit we verified or wrote. This must not fail
+/// quietly: an open PR with a foreign head would count against `OPTIMIZER_MAX_OPEN_PRS` and the
+/// finding would then be skipped forever. The PATCH is retried once, a missing PR number is
+/// looked up by head, everything is logged at ERROR level, and only a GitHub throttle is returned
+/// as an error (so the sweep stops). `Ok(true)` means it is confirmed closed.
+async fn close_pull_request(gh: &Gh<'_>, cfg: &PrConfig, p: &Proposal, number: Option<u64>) -> Result<bool> {
+    let n = match number {
+        Some(n) => n,
+        None => match find_pull_request(gh, cfg, &p.branch).await {
+            Ok(Some((n, _, _))) => n,
+            Ok(None) => {
+                tracing::error!("optimizer PR: cannot find the pull request for {} to close it", p.branch);
+                return Ok(false);
+            }
+            Err(e) if is_throttled(&e) => {
+                tracing::error!("optimizer PR: throttled while looking up the unverified pull request for {}: close it manually", p.branch);
+                return Err(e);
+            }
+            Err(e) => {
+                tracing::error!("optimizer PR: cannot look up the pull request for {} to close it: {e}", p.branch);
+                return Ok(false);
+            }
+        },
+    };
+    for attempt in 1..=2 {
+        match gh.call(Method::PATCH, &format!("pulls/{n}"), Some(json!({ "state": "closed" }))).await {
+            Ok((st, v)) if st == StatusCode::OK && v["state"].as_str() == Some("closed") => return Ok(true),
+            Ok((st, _)) => tracing::error!("optimizer PR: closing pull request #{n} for {} returned {st} (attempt {attempt})", p.branch),
+            Err(e) if is_throttled(&e) => {
+                tracing::error!("optimizer PR: throttled while closing pull request #{n} (unverified head): close it manually");
+                return Err(e);
+            }
+            Err(e) => tracing::error!("optimizer PR: closing pull request #{n} for {} failed (attempt {attempt}): {e}", p.branch),
+        }
+    }
+    tracing::error!("optimizer PR: COULD NOT CLOSE pull request #{n} for {}: its head is not the verified commit; close it manually", p.branch);
+    Ok(false)
+}
+
+fn aborted_head_message(p: &Proposal, closed: bool) -> String {
+    format!(
+        "pull request head for {} is not the verified commit; {}",
+        p.branch,
+        if closed { "closed it again" } else { "COULD NOT CLOSE IT: check the repository" }
+    )
+}
+
+/// The PR POST failed or its response was lost: if the pull request exists anyway, hold it to
+/// the same standard (its head must be the commit we expect) instead of leaving it unverified.
+/// `Ok(None)`: no such PR, carry on with the normal failure path.
+async fn reconcile_lost_pr(gh: &Gh<'_>, cfg: &PrConfig, p: &Proposal, expected_head: &str) -> Result<Option<Step>> {
+    match find_pull_request(gh, cfg, &p.branch).await {
+        Ok(Some((n, head_sha, url))) => {
+            if head_sha.as_deref() == Some(expected_head) {
+                Ok(Some(Step::Opened(url)))
+            } else {
+                let closed = close_pull_request(gh, cfg, p, Some(n)).await?;
+                Ok(Some(Step::Aborted(aborted_head_message(p, closed))))
+            }
+        }
+        Ok(None) => Ok(None),
+        Err(e) if is_throttled(&e) => Err(e),
+        Err(e) => {
+            tracing::warn!("optimizer PR: cannot check for a pull request after a failed create: {e}");
+            Ok(None)
+        }
+    }
+}
+
 /// What `step` achieved.
 enum Step {
     Opened(String),
@@ -718,8 +839,8 @@ async fn open_one(gh: &Gh<'_>, cfg: &PrConfig, base_sha: &str, p: &Proposal) -> 
     // an orphan from a failed run that we may resume, but only after verifying it is ours.
     let (st, v) = gh.call(Method::GET, &format!("git/ref/heads/{}", p.branch), None).await?;
     let tip0: Option<String> = match st {
-        StatusCode::OK => match v["object"]["sha"].as_str() {
-            Some(sha) if is_sha(sha) => Some(sha.to_string()),
+        StatusCode::OK => match (v["object"]["type"].as_str(), v["object"]["sha"].as_str()) {
+            (Some("commit"), Some(sha)) if is_sha(sha) => Some(sha.to_string()),
             _ => bail!("branch lookup returned no usable commit sha"),
         },
         StatusCode::NOT_FOUND => None,
@@ -728,31 +849,33 @@ async fn open_one(gh: &Gh<'_>, cfg: &PrConfig, base_sha: &str, p: &Proposal) -> 
     // `parent`: the commit our file must land on top of; `expected_head`: the commit the PR
     // head must be at when it is created (only known after our own commit, if any).
     let mut file_on_branch = false;
-    let parent: String;
-    if let Some(tip0) = &tip0 {
-        if has_pull_request(gh, cfg, &p.branch).await? {
-            return Ok(Outcome::Skipped);
-        }
-        match verify_resume(gh, base_sha, tip0, p).await? {
-            Ok(has_file) => {
-                file_on_branch = has_file;
-                tracing::warn!("optimizer PR: branch {} exists without a pull request; resuming", p.branch);
-            }
-            Err(reason) => {
-                tracing::warn!("optimizer PR: not touching existing branch {}: {reason}", p.branch);
+    let parent: String = match &tip0 {
+        Some(tip0) => {
+            if has_pull_request(gh, cfg, &p.branch).await? {
                 return Ok(Outcome::Skipped);
             }
+            match verify_resume(gh, base_sha, tip0, p).await? {
+                Ok(has_file) => {
+                    file_on_branch = has_file;
+                    tracing::warn!("optimizer PR: branch {} exists without a pull request; resuming", p.branch);
+                }
+                Err(reason) => {
+                    tracing::warn!("optimizer PR: not touching existing branch {}: {reason}", p.branch);
+                    return Ok(Outcome::Skipped);
+                }
+            }
+            tip0.clone()
         }
-        parent = tip0.clone();
-    } else {
-        let (st, _) = gh
-            .call(Method::POST, "git/refs", Some(json!({ "ref": format!("refs/heads/{}", p.branch), "sha": base_sha })))
-            .await?;
-        if st != StatusCode::CREATED {
-            bail!("creating branch returned {st}");
+        None => {
+            let (st, _) = gh
+                .call(Method::POST, "git/refs", Some(json!({ "ref": format!("refs/heads/{}", p.branch), "sha": base_sha })))
+                .await?;
+            if st != StatusCode::CREATED {
+                bail!("creating branch returned {st}");
+            }
+            base_sha.to_string()
         }
-        parent = base_sha.to_string();
-    }
+    };
     let created_branch = tip0.is_none();
 
     let date = chrono::Utc::now().format("%Y-%m-%d").to_string();
@@ -784,38 +907,36 @@ async fn open_one(gh: &Gh<'_>, cfg: &PrConfig, base_sha: &str, p: &Proposal) -> 
                 _ => bail!("contents API returned no commit sha"),
             }
         }
-        let (st, v) = gh
-            .call(
-                Method::POST,
-                "pulls",
-                Some(json!({
-                    "title": pr_title(p),
-                    "head": p.branch,
-                    "base": cfg.base,
-                    "body": PR_BODY,
-                    "maintainer_can_modify": false,
-                })),
-            )
-            .await?;
-        if st != StatusCode::CREATED {
-            bail!("opening pull request returned {st}");
-        }
+        let body = json!({
+            "title": pr_title(p),
+            "head": p.branch,
+            "base": cfg.base,
+            "body": PR_BODY,
+            "maintainer_can_modify": false,
+        });
+        let v = match gh.call(Method::POST, "pulls", Some(body)).await {
+            Ok((st, v)) if st == StatusCode::CREATED => v,
+            Ok((st, _)) => {
+                // e.g. 422 "a pull request already exists": hold any existing PR to the same standard
+                if let Some(step) = reconcile_lost_pr(gh, cfg, p, &expected_head).await? {
+                    return Ok(step);
+                }
+                bail!("opening pull request returned {st}");
+            }
+            Err(e) if is_throttled(&e) => return Err(e),
+            Err(e) => {
+                // the request may have succeeded with the response lost
+                if let Some(step) = reconcile_lost_pr(gh, cfg, p, &expected_head).await? {
+                    return Ok(step);
+                }
+                return Err(e);
+            }
+        };
         // The head could have moved between our commit and the PR: it must be exactly the
-        // commit we verified or wrote, otherwise close the PR again (fail closed).
+        // commit we verified or wrote, otherwise close the PR again (fail closed, loudly).
         if v["head"]["sha"].as_str() != Some(expected_head.as_str()) {
-            let closed = match v["number"].as_u64() {
-                Some(n) => gh
-                    .call(Method::PATCH, &format!("pulls/{n}"), Some(json!({ "state": "closed" })))
-                    .await
-                    .map(|(st, _)| st == StatusCode::OK)
-                    .unwrap_or(false),
-                None => false,
-            };
-            return Ok(Step::Aborted(format!(
-                "pull request head for {} is not the verified commit; {}",
-                p.branch,
-                if closed { "closed it again" } else { "COULD NOT CLOSE IT: check the repository" }
-            )));
+            let closed = close_pull_request(gh, cfg, p, v["number"].as_u64()).await?;
+            return Ok(Step::Aborted(aborted_head_message(p, closed)));
         }
         Ok(Step::Opened(v["html_url"].as_str().unwrap_or("").to_string()))
     };
@@ -919,9 +1040,9 @@ async fn preflight(gh: &Gh<'_>, cfg: &PrConfig) -> Result<usize> {
 
 async fn base_sha(gh: &Gh<'_>, cfg: &PrConfig) -> Result<String> {
     let (st, v) = gh.call(Method::GET, &format!("git/ref/heads/{}", cfg.base), None).await?;
-    match (st, v["object"]["sha"].as_str()) {
-        (StatusCode::OK, Some(sha)) if !sha.is_empty() => Ok(sha.to_string()),
-        _ => bail!("cannot read base branch '{}' (status {st})", cfg.base),
+    match (st, v["object"]["type"].as_str(), v["object"]["sha"].as_str()) {
+        (StatusCode::OK, Some("commit"), Some(sha)) if is_sha(sha) => Ok(sha.to_string()),
+        _ => bail!("cannot read base branch '{}' as a commit (status {st})", cfg.base),
     }
 }
 
