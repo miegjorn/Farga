@@ -165,6 +165,8 @@ const DEFAULT_MAX_PROMPT_CHARS: usize = 60_000;
 /// Daily token budget (`OPTIMIZER_DAILY_TOKEN_BUDGET`); `0` disables the budget.
 const DEFAULT_DAILY_TOKEN_BUDGET: u64 = 200_000;
 const MAX_OUTPUT_TOKENS: u64 = 1024;
+/// Largest Messages API response the sweep reads (the output is capped at 1024 tokens).
+const MAX_API_RESPONSE_BYTES: usize = 1024 * 1024;
 const DEFAULT_API_URL: &str = "https://api.anthropic.com/v1/messages";
 /// KV key prefix for the per-UTC-day usage counter (`optimizer/budget/<YYYY-MM-DD>`).
 const BUDGET_KV_PREFIX: &str = "optimizer/budget/";
@@ -416,17 +418,29 @@ async fn request_findings(cfg: &SweepConfig, summaries: &str) -> Result<(Vec<Swe
         "max_tokens": MAX_OUTPUT_TOKENS,
         "messages": [{"role": "user", "content": prompt}]
     });
-    let resp = reqwest::Client::new()
-        .post(&cfg.api_url)
+    // The key travels in `x-api-key`, which reqwest does NOT strip on a cross-host redirect, so
+    // never follow one; and never route it through an ambient HTTP(S)_PROXY.
+    let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(180))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .map_err(|_| anyhow::anyhow!("cannot build http client"))?;
+    let resp = client
+        .post(&cfg.api_url)
         .header("x-api-key", api_key)
         .header("anthropic-version", "2023-06-01")
         .header("content-type", "application/json")
         .json(&body)
         .send()
-        .await?
-        .error_for_status()?;
-    let json: serde_json::Value = resp.json().await?;
+        .await
+        .map_err(|e| anyhow::anyhow!("Anthropic request failed: {}", e.without_url()))?;
+    // anything but 2xx (including an unfollowed 3xx) is an error; the body is not read
+    if !resp.status().is_success() {
+        anyhow::bail!("Anthropic API returned status {}", resp.status());
+    }
+    let json: serde_json::Value = serde_json::from_slice(&read_capped(resp).await?)
+        .map_err(|_| anyhow::anyhow!("unexpected Anthropic response (not JSON)"))?;
     let text = json["content"][0]["text"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("unexpected Anthropic response shape"))?;
@@ -435,6 +449,23 @@ async fn request_findings(cfg: &SweepConfig, summaries: &str) -> Result<(Vec<Swe
         _ => None,
     };
     Ok((parse_findings(text)?, tokens))
+}
+
+/// Read a response body, refusing anything over [`MAX_API_RESPONSE_BYTES`] (declared or actual).
+async fn read_capped(mut resp: reqwest::Response) -> Result<Vec<u8>> {
+    if resp.content_length().is_some_and(|n| n > MAX_API_RESPONSE_BYTES as u64) {
+        anyhow::bail!("Anthropic response too large");
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) =
+        resp.chunk().await.map_err(|e| anyhow::anyhow!("reading Anthropic response failed: {}", e.without_url()))?
+    {
+        if buf.len() + chunk.len() > MAX_API_RESPONSE_BYTES {
+            anyhow::bail!("Anthropic response too large");
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 fn parse_findings(text: &str) -> Result<Vec<SweepFinding>> {
@@ -674,6 +705,102 @@ mod tests {
         assert_eq!(pick_api_key(Some(" own\n"), None).as_deref(), Some("own"));
         assert_eq!(pick_api_key(None, None), None);
         assert_eq!(pick_api_key(Some(""), Some(" ")), None);
+    }
+
+    /// A server that records every request's `x-api-key` and answers with `reply`.
+    async fn recording_server(
+        route: &'static str,
+        reply: axum::response::Response,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let s = seen.clone();
+        let reply = Arc::new(Mutex::new(Some(reply)));
+        let app = axum::Router::new().route(
+            route,
+            axum::routing::any(move |headers: axum::http::HeaderMap| {
+                let s = s.clone();
+                let reply = reply.clone();
+                async move {
+                    s.lock().unwrap().push(
+                        headers.get("x-api-key").and_then(|v| v.to_str().ok()).unwrap_or("").to_string(),
+                    );
+                    reply.lock().unwrap().take().unwrap_or_default()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}{route}"), seen)
+    }
+
+    #[tokio::test]
+    async fn a_redirect_is_not_followed_so_the_key_never_leaves() {
+        use axum::response::IntoResponse;
+        let (target, target_seen) = recording_server("/steal", axum::Json(serde_json::json!({"content": [{"text": "[]"}]})).into_response()).await;
+        let redirect = (axum::http::StatusCode::TEMPORARY_REDIRECT, [(axum::http::header::LOCATION, target)]).into_response();
+        let (url, first_seen) = recording_server("/v1/messages", redirect).await;
+        let e = request_findings(&cfg(&url, 100, 0), "x").await.unwrap_err();
+        assert!(e.to_string().contains("307"), "{e}");
+        assert_eq!(first_seen.lock().unwrap().as_slice(), ["test-key"]);
+        assert!(target_seen.lock().unwrap().is_empty(), "the redirect target must never be contacted");
+        assert!(!e.to_string().contains("test-key"));
+    }
+
+    #[tokio::test]
+    async fn an_error_status_is_an_error_without_reading_the_body() {
+        use axum::response::IntoResponse;
+        let (url, _) = recording_server("/v1/messages", (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom").into_response()).await;
+        let e = request_findings(&cfg(&url, 100, 0), "x").await.unwrap_err();
+        assert!(e.to_string().contains("500") && !e.to_string().contains("boom"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn an_oversized_response_is_refused() {
+        use axum::response::IntoResponse;
+        // declared length over the cap
+        let big = "x".repeat(MAX_API_RESPONSE_BYTES + 1);
+        let (url, _) = recording_server("/v1/messages", big.clone().into_response()).await;
+        let e = request_findings(&cfg(&url, 100, 0), "x").await.unwrap_err();
+        assert!(e.to_string().contains("too large"), "{e}");
+        // no declared length (chunked): the running total is checked
+        let url = chunked_server(MAX_API_RESPONSE_BYTES + 1).await;
+        let e = request_findings(&cfg(&url, 100, 0), "x").await.unwrap_err();
+        assert!(e.to_string().contains("too large"), "{e}");
+        // a response under the cap still works
+        let ok = axum::Json(serde_json::json!({"content": [{"text": "[]"}], "usage": {"input_tokens": 1, "output_tokens": 2}}));
+        let (url, _) = recording_server("/v1/messages", ok.into_response()).await;
+        let (f, tokens) = request_findings(&cfg(&url, 100, 0), "x").await.unwrap();
+        assert!((f.len(), tokens) == (0, Some(3)));
+    }
+
+    /// A raw server that answers with a chunked (no Content-Length) body of `n` bytes.
+    async fn chunked_server(n: usize) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65536];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n").await;
+                    let chunk = vec![b'x'; 16 * 1024];
+                    let mut sent = 0;
+                    while sent < n {
+                        if s.write_all(format!("{:x}\r\n", chunk.len()).as_bytes()).await.is_err()
+                            || s.write_all(&chunk).await.is_err()
+                            || s.write_all(b"\r\n").await.is_err()
+                        {
+                            return;
+                        }
+                        sent += chunk.len();
+                    }
+                    let _ = s.write_all(b"0\r\n\r\n").await;
+                });
+            }
+        });
+        format!("http://{addr}/v1/messages")
     }
 
     #[tokio::test]

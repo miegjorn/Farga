@@ -632,7 +632,7 @@ Implemented as `run_scheduled_sweep(pool)`: gathers recent live signals/artifact
 | `OPTIMIZER_MODEL` | `claude-sonnet-4-6` | Model used for the sweep |
 | `OPTIMIZER_MAX_PROMPT_CHARS` | `60000` | Cap on the summaries part of the sweep prompt (most recently active projects first) |
 | `OPTIMIZER_DAILY_TOKEN_BUDGET` | `200000` | Tokens per UTC day the sweep may spend; `0` disables the budget |
-| `OPTIMIZER_API_URL` | `https://api.anthropic.com/v1/messages` | Messages API endpoint (override for tests or a proxy) |
+| `OPTIMIZER_API_URL` | `https://api.anthropic.com/v1/messages` | Messages API endpoint (override for tests or a reverse proxy). The sweep's client never follows redirects (the key is sent in `x-api-key`), ignores `HTTP(S)_PROXY`, treats any non-2xx status as an error and refuses responses over 1 MiB |
 
 ### Proposal pull requests (`optimizer_pr.rs`)
 
